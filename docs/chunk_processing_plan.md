@@ -216,15 +216,11 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
        `process_all`/`ImportOrchestrator.run`; SQL-Trace-Messung steht noch aus.)*
 2. [x] Den Match-Key vorladen (größter Gewinn). *(`MappingProcessorFactory.prefetch`;
        Match-Keys mit `processor_func` nur mit `prefetch_processed_match_keys = True`.)*
-       *Literale über `query_literal`/`string_literal` (USM `getAsQueryLiteral`) statt eigener `oql_str`; Match-/Relationsbedingungen via `equals_condition`.)*
-3. [ ] Tests für Chunk-Modus und `LookupCache` (Fake-Harness braucht
-       `createIterator` mit `in()`, `hasNext`/`next`, `limitedTo`, `readIncrement`).
-       Außerdem: `getFunctionProvider().getAsQueryLiteral` in der Fake-VM,
-       `test_support.bootstrap()` reparieren (`VM` undefiniert), Tests auf
-       `RowResult`/`_handle_record` umstellen (statt `_process_record`,
-       `_process_row`, `_mark_as_processed`, Tupel-Rückgabe).
-       Fehlerpolitik testen (Feldfehler behält Zeile; ValidationError aus
-       `set_target_value` lässt die Zeile scheitern).
+       *Literale über `query_literal`/`string_literal` (USM `getAsQueryLiteral`) statt eigener `oql_str`; Match-/Relationsbedingungen via `equals_condition`.*
+3. [x] Tests für Chunk-Modus und `LookupCache`, Pipeline und Fehlerverhalten
+       (`tests/unit/test_chunk_processing.py`, `tests/unit/test_factory_pipeline.py`);
+       Fake-Harness um `vm.core.api`, `getFunctionProvider`, `in()`-Bedingungen
+       und die Iterator-API erweitert; bestehende Tests auf `RowResult` umgestellt.
 4. [ ] Die RelationFields (und Chain-Factories) vorladen.
 5. [ ] Key-Blöcke für neue Objekte; `updateOnDatabase` für Reconciler und
        Statusmarkierung.

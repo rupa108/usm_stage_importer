@@ -11,6 +11,8 @@ structures so that unit tests can inspect the resulting state directly.
 The module is Python 2 / Jython compatible (the framework targets that runtime).
 """
 
+import re
+
 
 # ==============================================================================
 # Business object field
@@ -226,17 +228,53 @@ class FakeFilter(object):
 
 
 class FakeIterator(object):
-    """Iterates over BOs; supports ``committedAfter`` used for batch commits."""
+    """Emulates ``ApiBOIterator``: Python iteration plus ``hasNext``/``next``
+    and the fluent configuration methods. The configuration is only recorded
+    (no commits, no TRL filtering)."""
 
-    def __init__(self, records):
+    def __init__(self, records, condition=""):
         self._records = list(records)
+        self._pos = 0
+        self.condition = condition
         self.commit_batch_size = None
+        self.read_increment = None
+        self.trl_type = None
+        self.resolved = None
+        self.aborted = False
 
-    def committedAfter(self, size):
+    def commitedAfter(self, size):
         self.commit_batch_size = size
+        return self
+
+    # Old misspelling, kept for tests that still use it.
+    committedAfter = commitedAfter
+
+    def readIncrement(self, size):
+        self.read_increment = size
+        return self
+
+    def limitedTo(self, trl_type):
+        self.trl_type = trl_type
+        return self
+
+    def withResolved(self, fields):
+        self.resolved = list(fields)
+        return self
+
+    def hasNext(self):
+        return self._pos < len(self._records)
+
+    def next(self):
+        record = self._records[self._pos]
+        self._pos += 1
+        return record
+
+    def abort(self):
+        self.aborted = True
 
     def __iter__(self):
-        return iter(self._records)
+        while self.hasNext():
+            yield self.next()
 
 
 # ==============================================================================
@@ -275,12 +313,12 @@ class FakeBOType(object):
     def _matches(self, condition):
         if not condition:
             return [bo for bo in self._store if not bo._removed]
-        field, value = _parse_condition(condition)
+        field, values = _parse_condition(condition)
         result = []
         for bo in self._store:
             if bo._removed:
                 continue
-            if field in bo and bo.getBOField(field).getValue() == value:
+            if field in bo and _as_text(bo.getBOField(field).getValue()) in values:
                 result.append(bo)
         return result
 
@@ -293,20 +331,60 @@ class FakeBOType(object):
         return FakeFilter([])
 
     def createIterator(self, tr, condition=""):
-        return FakeIterator(self._matches(condition))
+        return FakeIterator(self._matches(condition), condition)
 
     def __repr__(self):
         return "<FakeBOType %s>" % self.name
 
 
+def _as_text(value):
+    """Values are compared as text, like the framework's string conditions."""
+    if value is None:
+        return None
+    return value if isinstance(value, basestring) else unicode(value)
+
+
+_LITERAL = re.compile(r"'((?:[^'\\]|\\.)*)'|(null|true|false|[-0-9.:\s]+)")
+
+
+def _parse_literals(text):
+    """Parse comma separated OQL literals (``'a\\'b'``, ``42``, ``null``)."""
+    values = []
+    for quoted, bare in _LITERAL.findall(text):
+        if quoted or not bare:
+            values.append(re.sub(r"\\(.)", r"\1", quoted))
+        else:
+            bare = bare.strip()
+            if bare:
+                values.append(None if bare == "null" else bare)
+    return values
+
+
 def _parse_condition(condition):
-    """Parse a trivial ``field == 'value'`` condition used by the framework."""
+    """Parse the conditions the framework builds: ``field == <literal>`` or
+    ``in(field, <literal>, ...)``. Returns ``(field, set_of_text_values)``."""
+    stripped = condition.strip()
+    if stripped.startswith("in(") and stripped.endswith(")"):
+        field, _, rest = stripped[3:-1].partition(",")
+        return field.strip(), set(_parse_literals(rest))
     if "==" not in condition:
         raise ValueError("Unsupported condition for FakeBOType: %r" % condition)
     left, right = condition.split("==", 1)
-    field = left.strip()
-    value = right.strip().strip("'\"")
-    return field, value
+    return left.strip(), set(_parse_literals(right))
+
+
+class FakeFunctionProvider(object):
+    """Emulates ``ApiFunctionProvider.getAsQueryLiteral`` (verified against
+    USM 5.3 for strings, null, numbers and booleans)."""
+
+    def getAsQueryLiteral(self, value):
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, long, float)):
+            return unicode(value)
+        return u"'" + unicode(value).replace(u"\\", u"\\\\").replace(u"'", u"\\'") + u"'"
 
 
 # ==============================================================================
@@ -392,6 +470,9 @@ class FakeVMApi(object):
             object_link_fields=cfg.get("object_link_fields"),
             collection_fields=cfg.get("collection_fields"),
         )
+
+    def getFunctionProvider(self):
+        return FakeFunctionProvider()
 
     def get_store(self, name):
         """Test helper: direct access to the in-memory store for a BO type."""
