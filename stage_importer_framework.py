@@ -23,6 +23,7 @@ from de.usu.s3.api import ApiBObject, ApiTransaction, ApiBOType # type: ignore
 from vm.core.api import From, Import
 S3ConversionException = From("de.usu.s3.exception").Import ("S3ConversionException")
 from typing import Any, List, Tuple, Callable
+import sys
 import traceback
 
 # needed for deepcopy on meta in meta class
@@ -621,10 +622,79 @@ class AbstractRepository(object):
         # type: (tr: ApiTransaction) -> Iterator[ApiBObject]
         raise NotImplementedError("Subclasses must implement get_unprocessed_records()")
 
+class RowResult(object):
+    """
+    Outcome of :meth:`AbstractFactory.process_row` for one record.
+
+    A row is either *processed* (with the resulting target BO) or *skipped*
+    (with a reason). Failures are not a result: :meth:`process_row` raises an
+    exception, which the factory's error boundary handles.
+    """
+    PROCESSED = "PROCESSED"
+    SKIPPED = "SKIPPED"
+
+    def __init__(self, status, target=None, created=False, reason=None):
+        self.status = status
+        self.target = target
+        self.created = created
+        self.reason = reason
+
+    @classmethod
+    def processed(cls, target, created=False):
+        # type: (ApiBObject, bool) -> RowResult
+        return cls(cls.PROCESSED, target=target, created=created)
+
+    @classmethod
+    def skipped(cls, reason):
+        # type: (str) -> RowResult
+        return cls(cls.SKIPPED, reason=reason)
+
+    @property
+    def is_processed(self):
+        return self.status == RowResult.PROCESSED
+
+    def __repr__(self):
+        if self.is_processed:
+            return "RowResult(PROCESSED, target=%r, created=%r)" % (self.target, self.created)
+        return "RowResult(SKIPPED, reason=%r)" % self.reason
+
+
 class AbstractFactory(object):
     """
     Abstract base class for a factory that processes records from a repository.
     The factory handles one or more processor classes that do the actual processing.
+
+    Processing is organized in layers. Each layer has one responsibility, and
+    the table says what you take on when you override it:
+
+    =====================  ==========================================  ==========================
+    Layer                  Methods                                     Override?
+    =====================  ==========================================  ==========================
+    Loop                   :meth:`process_all`                         No. Iteration, chunks,
+                                                                       commits.
+    Error boundary         :meth:`_handle_record`                      No. Use the ``on_record_*``
+                                                                       hooks instead.
+    Row pipeline           :meth:`process_row` -> :class:`RowResult`   Yes, to define your own
+                                                                       pipeline. Reuse the steps.
+    Steps                  ``resolve_source``, ``select_processor``,   Yes, one step at a time;
+                           ``resolve_target``, ``run_processor``       call ``super()`` to extend.
+    Hooks                  ``prepare_source_record``,                  Yes, preferred. The
+                           ``should_process``, ``build_processor``,    pipeline, error handling
+                           ``on_target_*``, ``on_record_*``            and caching stay intact.
+    =====================  ==========================================  ==========================
+
+    Error handling: :meth:`process_row` returns a :class:`RowResult` for
+    processed and skipped rows and raises for failed rows.
+
+    * Field level (:class:`MappingProcessor`): an unknown error skips the
+      field, the row is still saved; a :class:`ValidationError` fails the row.
+    * Row level (:meth:`_handle_record`): the failure is counted and logged,
+      :meth:`on_record_failed` is called and processing continues with the
+      next record. To abort the whole import instead, re-raise the exception
+      from :meth:`on_record_failed`. On a :class:`ValidationError` a newly
+      created target is removed again; field values are only written after
+      all fields were computed, so an existing target stays untouched if the
+      error comes from a field.
 
     Arguments:
         source_repository (AbstractRepository): An object that provides the records to be processed.
@@ -643,6 +713,7 @@ class AbstractFactory(object):
         self.default_processor_class = default_processor_class
         self.rules = rules if rules else []
         self.processed_count = 0
+        self.skipped_count = 0
         self.failed_count = 0
         self.active_target_keys = set()
 
@@ -660,18 +731,87 @@ class AbstractFactory(object):
                 assert isinstance(cls, type), "Processor must be a class, not an object!"
                 assert issubclass(cls, AbstractProcessor), "Processor class %s must be a subclass of AbstractProcessor" % cls.__name__
 
-    @abstractmethod
-    def process_all(self, tr, commit_batch_size=None):
-        # type: (ApiTransaction, int) -> None
-        """
-        Contains the main loop that iterates over all records from the
-        repository, delegating the per-record work to :meth:`process_row` and
-        taking care of error accounting and batch commits.
+    # --------------------------------------------------------------------------
+    # Loop and error boundary (framework internals, not meant to be overridden)
+    # --------------------------------------------------------------------------
 
-        Concrete factories of this module additionally accept ``chunk_size``
-        (see :meth:`_process_in_chunks`).
+    def process_all(self, tr, commit_batch_size=None, chunk_size=None):
+        # type: (ApiTransaction, int, int) -> None
         """
-        raise NotImplementedError("Subclasses must implement process_all()")
+        Main loop: iterates over all records of the repository and hands each
+        one to the error boundary (:meth:`_handle_record`), which calls
+        :meth:`process_row`.
+
+        Without ``chunk_size`` the records are processed one by one and the
+        iterator commits every ``commit_batch_size`` records (``commitedAfter``).
+
+        With ``chunk_size`` the records are processed chunk-wise (see
+        :meth:`_process_in_chunks`); ``commit_batch_size`` is ignored then.
+        """
+        log_("--- Starting %s ---" % type(self).__name__, VM.LOG_INFO)
+        iterator = self.repository.get_unprocessed_records(tr)
+        if chunk_size:
+            if commit_batch_size:
+                log_("commit_batch_size=%s is ignored, committing after each chunk of %s records."
+                     % (commit_batch_size, chunk_size), VM.LOG_INFO)
+            self._process_in_chunks(tr, iterator, chunk_size, self._handle_record)
+            return
+
+        if commit_batch_size:
+            iterator.commitedAfter(commit_batch_size)
+
+        for record in iterator:
+            self._handle_record(tr, record)
+
+    def _handle_record(self, tr, record):
+        # type: (ApiTransaction, ApiBObject) -> None
+        """
+        Error boundary for one record: calls :meth:`process_row`, keeps the
+        counters and calls the ``on_record_*`` hooks.
+
+        Not meant to be overridden.
+
+        Error policy per record: every exception raised by :meth:`process_row`
+        is counted and logged, :meth:`on_record_failed` is called and the
+        import continues with the next record. An exception raised by
+        :meth:`on_record_failed` aborts the import.
+
+        What a failed row leaves behind is decided by the pipeline, not here:
+        on a :class:`ValidationError` the mapping factory removes a newly
+        created target (see :meth:`MappingProcessorFactory.run_processor`).
+        Unknown errors inside a single field do not reach this method at all:
+        the :class:`MappingProcessor` skips the field and keeps the row.
+
+        There is deliberately no ``tr.doRollBack(sync_point)`` per row: after a
+        rollback the USM transaction is not usable any more.
+        """
+        try:
+            result = self.process_row(tr, record)
+        except:
+            # Exception and Java throwables that are not Python exceptions.
+            self._record_failure(tr, record, sys.exc_info()[1], traceback.format_exc())
+            return
+
+        if result is None or not result.is_processed:
+            reason = result.reason if result is not None else "process_row returned no result"
+            self.skipped_count += 1
+            log_("Skipping record '%s': %s" % (record.getMoniker(), reason), VM.LOG_DEBUG, record)
+            self.on_record_skipped(tr, record, result)
+        else:
+            self.processed_count += 1
+            self.on_record_processed(tr, record, result)
+
+    def _record_failure(self, tr, record, exc, stack_trace):
+        self.failed_count += 1
+        if isinstance(exc, AmbiguousProcessorError):
+            message = "%s: %s Conflicting processors: %s" % (type(exc).__name__, exc.message, exc.matching_processors)
+        elif isinstance(exc, ValidationError):
+            message = "%s: %s" % (type(exc).__name__, exc.message)
+        else:
+            message = "Failed to process '%s': %s: %s" % (record.getMoniker(), type(exc).__name__, exc)
+            log_(stack_trace, VM.LOG_EXCEPTION, record)
+        log_(message, VM.LOG_ERROR, record)
+        self.on_record_failed(tr, record, exc)
 
     def prefetch(self, tr, chunk):
         # type: (ApiTransaction, list) -> None
@@ -719,19 +859,22 @@ class AbstractFactory(object):
             log_("%s lookup statistics: %s" % (type(self).__name__, self.lookup_cache.get_summary()), VM.LOG_INFO)
             self.lookup_cache = None
 
-    @abstractmethod
-    def process_row(self, tr, row_bo):
-        # type: (ApiTransaction, ApiBObject) -> ApiBObject
-        """
-        Process a single record from the repository and return the resulting
-        target business object (or ``undefined`` when the record was skipped).
+    # --------------------------------------------------------------------------
+    # Row pipeline
+    # --------------------------------------------------------------------------
 
-        This is the natural per-record extension point of a factory. Overriding
-        it gives full control over how one record is turned into a target BO,
-        while the surrounding :meth:`process_all` loop continues to handle
-        iteration, error accounting and commits. For most customizations the
-        dedicated hooks (:meth:`prepare_source_record`, :meth:`should_process`,
-        :meth:`build_processor`, etc.) are preferable to overriding this method.
+    @abstractmethod
+    def process_row(self, tr, record):
+        # type: (ApiTransaction, ApiBObject) -> RowResult
+        """
+        The pipeline for one record. Returns ``RowResult.processed(target,
+        created)`` or ``RowResult.skipped(reason)``; raises if the record fails.
+
+        Override to define your own pipeline. The concrete factories compose
+        it from public steps (``resolve_source``, ``select_processor``,
+        ``resolve_target``, ``run_processor``) that you can call from your
+        override. Counting, logging, commits and chunking stay with the
+        framework. For most customizations the hooks are preferable.
         """
         raise NotImplementedError("Subclasses must implement process_row()")
 
@@ -825,6 +968,25 @@ class AbstractFactory(object):
         """
         pass
 
+    def on_record_processed(self, tr, record, result):
+        # type: (ApiTransaction, ApiBObject, RowResult) -> None
+        """
+        Hook invoked after a record has been processed successfully.
+
+        Override e.g. to mark the staging record as processed. ``result``
+        carries the target BO and whether it was created. The base
+        implementation does nothing.
+        """
+        pass
+
+    def on_record_skipped(self, tr, record, result):
+        # type: (ApiTransaction, ApiBObject, RowResult) -> None
+        """
+        Hook invoked when a record was skipped; ``result.reason`` says why.
+        The base implementation does nothing.
+        """
+        pass
+
     def on_record_failed(self, tr, row_bo, exc):
         # type: (ApiTransaction, ApiBObject, Exception) -> None
         """
@@ -832,12 +994,17 @@ class AbstractFactory(object):
 
         Called after the framework has accounted for the failure (counters,
         logging). Override for custom error handling, such as writing the error
-        back to the staging record. The base implementation does nothing.
+        back to the staging record.
+
+        Re-raising ``exc`` (or raising another exception) aborts the whole
+        import; in chunk mode the iterator is aborted cleanly. The base
+        implementation does nothing, so processing continues.
         """
         pass
 
     def get_summary(self):
-        return "Successfully processed: %d\nFailed: %d" % (self.processed_count, self.failed_count)
+        return "Successfully processed: %d\nSkipped: %d\nFailed: %d" % (
+            self.processed_count, self.skipped_count, self.failed_count)
 
 class AbstractReconciler(object):
     """Abstract base class for deactivating obsolete target records."""
@@ -978,6 +1145,17 @@ class MappingProcessor(AbstractProcessor):
         return result
 
     def process(self):
+        """
+        Maps all fields in two phases (compute all values, then write them).
+
+        Error policy per field:
+
+        * :class:`ValidationError` -> re-raised; the row fails. Values are only
+          written after all fields were computed, so a validation error from
+          ``map_value`` leaves the target untouched; the factory removes a
+          newly created target.
+        * any other error -> logged, the field is skipped, the row continues.
+        """
         log_("Applying declarative mappings using %s..." % self.__class__.__name__, VM.LOG_FINER, self.source)
         if not hasattr(self, '__processing_order__'):
             log_("`__processing_order__` not defined for %s. Field processing order is not guaranteed." % self.__class__.__name__, VM.LOG_FINER, self.source)
@@ -1002,6 +1180,9 @@ class MappingProcessor(AbstractProcessor):
         for descriptor, context in queue:
             try:
                 descriptor.set_target_value(context)
+            except ValidationError:
+                # A validation error rejects the whole row instead of being swallowed.
+                raise
             except (Exception, S3ConversionException) as e:
                 value = context.get_value(descriptor)
                 log_("Could not save value '%s' form '%s' to target '%s': %s" % (value, descriptor.source_field, descriptor.target_field, e), VM.LOG_WARN, self.source)
@@ -1489,6 +1670,16 @@ class _RulesMixin(object):
 
         return processor_class
 
+    def select_processor(self, tr, source_record):
+        # type: (ApiTransaction, ApiBObject) -> type
+        """
+        Pipeline step: selects the processor class for a (prepared) record via
+        the rules, falling back to the default processor class. Returns
+        ``None`` if nothing matches; raises :class:`AmbiguousProcessorError` if
+        more than one rule matches.
+        """
+        return self._get_processor_class(tr, source_record)
+
 class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
     """
     This is a base class for a relationship processor factory that MUST be subclassed.
@@ -1531,47 +1722,6 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
             assert issubclass(cls, AbstractProcessor), "Processor class must be a subclass of AbstractProcessor"
 
 
-    def process_all(self, tr, commit_batch_size=None, chunk_size=None):
-        """
-        Executes the relationship import process.
-
-        With ``chunk_size`` the rows are processed chunk-wise: lookups are
-        cached per chunk and the transaction is committed after each chunk
-        (see :meth:`AbstractFactory._process_in_chunks`).
-        """
-        log_("--- Starting Relationship Import Phase ---", VM.LOG_INFO)
-
-        iterator = self.repository.get_unprocessed_records(tr)
-        if chunk_size:
-            self._process_in_chunks(tr, iterator, chunk_size, self._process_row_safely)
-            return
-
-        for row_bo in iterator:
-            self._process_row_safely(tr, row_bo)
-
-    def _process_row_safely(self, tr, row_bo):
-        """Body of the main loop: processes one row and accounts for errors."""
-        try:
-            self.process_row(tr, row_bo)
-        except Exception as e:
-            self.failed_count += 1
-            if isinstance(e, AmbiguousProcessorError):
-                error_message = "%s: %s" % (type(e).__name__, e.message)
-                error_message += " Conflicting processors: %s" % e.matching_processors
-            elif isinstance(e, ValidationError):
-                error_message = "%s: %s" % (type(e).__name__, e.message)
-            else:
-                error_message = str(e)
-            log_(error_message, VM.LOG_ERROR, row_bo)
-            # Hook C: custom error handling.
-            self.on_record_failed(tr, row_bo, e)
-        except:
-            log_("Failed to process %s" % row_bo.getMoniker(), VM.LOG_ERROR, row_bo)
-            log_(traceback.format_exc(), VM.LOG_EXCEPTION, row_bo)
-            self.failed_count += 1
-        else:
-            self.processed_count += 1
-
     def get_source_condition(self, tr, row_bo):
         cls = type(self)
         source_condition = equals_condition(
@@ -1600,33 +1750,58 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
 
         return target_bo
 
-    def process_row(self, tr, row_bo):
+    def process_row(self, tr, record):
+        # type: (ApiTransaction, ApiBObject) -> RowResult
+        """
+        Pipeline for one relationship row: prepare the row, filter it, resolve
+        the source and target BOs, select the processor and let it create the
+        relationship.
+
+        Returns ``RowResult.processed(target_bo)`` or
+        ``RowResult.skipped(reason)``; raises if the row fails. See
+        :class:`AbstractFactory` for what overriding this or one of its steps
+        means.
+        """
+        row_bo = self.resolve_source(tr, record)
+        if row_bo is None:
+            return RowResult.skipped("prepare_source_record returned no record")
+        if not self.should_process(tr, row_bo):
+            return RowResult.skipped("should_process returned False")
+        source_bo, target_bo = self.resolve_endpoints(tr, row_bo)
+        if not source_bo or not target_bo:
+            return RowResult.skipped("source or target BO not found")
+        processor_class = self.select_processor(tr, row_bo)
+        if not processor_class:
+            return RowResult.skipped("no processor class matched")
+        self.run_processor(tr, processor_class, source_bo, target_bo, row_bo)
+        return RowResult.processed(target_bo)
+
+    def resolve_source(self, tr, record):
         # type: (ApiTransaction, ApiBObject) -> ApiBObject
         """
-        Processes a single relationship row from the data source: resolves the
-        source and target BOs and creates the relationship between them.
-
-        This is the per-record extension point of the relationship factory. The
-        surrounding :meth:`process_all` loop calls it for every row and handles
-        error accounting. Returns the related target BO, or :data:`undefined`
-        when the row was skipped.
+        Pipeline step: applies the :meth:`prepare_source_record` hook to the
+        raw row. Returns ``None`` if the row should be skipped.
         """
-        # Hook B: allow subclasses to mangle/enrich the raw relationship row.
-        row_bo = self.prepare_source_record(tr, row_bo)
-        if row_bo is None or row_bo is undefined:
-            return undefined
-        # Hook C: per-record filter.
-        if not self.should_process(tr, row_bo):
-            log_("Skipping relationship row '%s' (should_process returned False)." % row_bo.getMoniker(), VM.LOG_DEBUG, row_bo)
-            return undefined
-        source_bo = self.get_source_bo(tr, row_bo)
-        target_bo = self.get_target_bo(tr, row_bo)
-        if not source_bo or not target_bo:
-            log_("Source or target BO not found for row: %s" % row_bo.getMoniker(), VM.LOG_DEBUG, row_bo)
-            return undefined
-        ProcessorClass = self._get_processor_class(tr, row_bo)
-        # Hook A: route processor instantiation through the build hook.
-        processor = self.build_processor(tr, ProcessorClass, source_bo, target_bo, row_bo=row_bo)
+        row_bo = self.prepare_source_record(tr, record)
+        return None if row_bo is undefined else row_bo
+
+    def resolve_endpoints(self, tr, row_bo):
+        # type: (ApiTransaction, ApiBObject) -> tuple
+        """
+        Pipeline step: returns ``(source_bo, target_bo)`` for the row, using
+        :meth:`get_source_bo` and :meth:`get_target_bo` (cached in chunk mode).
+        """
+        return self.get_source_bo(tr, row_bo), self.get_target_bo(tr, row_bo)
+
+    def run_processor(self, tr, processor_class, source_bo, target_bo, row_bo):
+        # type: (ApiTransaction, type, ApiBObject, ApiBObject, ApiBObject) -> AbstractProcessor
+        """
+        Pipeline step: builds the processor (:meth:`build_processor` hook), runs
+        its lifecycle (``pre_process``, ``process``, ``post_process``) and
+        records the active keys for reconciliation, also if the processor
+        fails. Returns the processor.
+        """
+        processor = self.build_processor(tr, processor_class, source_bo, target_bo, row_bo=row_bo)
         if self.lookup_cache is not None:
             processor.lookup_cache = self.lookup_cache
         try:
@@ -1637,14 +1812,11 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
             self.active_target_keys.add(source_bo.getMoniker())
             self.active_target_keys.add(target_bo.getMoniker())
             self.active_target_keys.update(processor.get_active_keys())
-        return target_bo
-
-    def _process_row(self, tr, row_bo):
-        """Deprecated alias for :meth:`process_row`, kept for backward compatibility."""
-        return self.process_row(tr, row_bo)
+        return processor
 
     def get_summary(self):
-        return "Processed relationship links: %d\nFailed rows: %d" % (self.processed_count, self.failed_count)
+        return "Processed relationship links: %d\nSkipped rows: %d\nFailed rows: %d" % (
+            self.processed_count, self.skipped_count, self.failed_count)
 
     # Let abc take care of checking subclasses define these properties as documented above.
     @abstractproperty
@@ -1850,157 +2022,95 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
             key_value = match_key_field.get_processed_value(context)
         return key_value
 
-    def get_or_create_target(self, tr, staging_record, processor_class):
-        target_bo = self.get_target_bo(tr, staging_record, processor_class)
-        if not target_bo:
-            generate_key = self.generate_key if self.generate_key is not None else processor_class.generate_key()
-            target_type = getattr(processor_class.meta, "target_type", None) or self.target_type
-            target_bo = target_type.createBO(tr, generate_key)
-            created = True
-        else:
-            created = False
-
-        return target_bo, created
-
-    def process_all(self, tr, commit_batch_size=None, chunk_size=None):
+    def resolve_target(self, tr, source_record, processor_class):
+        # type: (ApiTransaction, ApiBObject, type) -> tuple
         """
-        Processes all records of the repository.
-
-        Without ``chunk_size`` the records are processed one by one and the
-        iterator commits every ``commit_batch_size`` records (``commitedAfter``).
-
-        With ``chunk_size`` the records are processed chunk-wise: the target
-        BOs of a chunk are prefetched (:meth:`prefetch`), lookups are cached,
-        and the transaction is committed after each chunk.
-        ``commit_batch_size`` is ignored in this mode.
+        Pipeline step: find-or-create. Returns ``(target_bo, created)``; looks
+        the target up via :meth:`get_target_bo` (cached/prefetched in chunk
+        mode) and creates a new one if nothing is found.
         """
-        iterator = self.repository.get_unprocessed_records(tr)
-        if chunk_size:
-            if commit_batch_size:
-                log_("commit_batch_size=%s is ignored, committing after each chunk of %s records."
-                     % (commit_batch_size, chunk_size), VM.LOG_INFO)
-            self._process_in_chunks(tr, iterator, chunk_size, self._process_record_safely)
-            return
-
-        if commit_batch_size:
-            iterator.commitedAfter(commit_batch_size)
-
-        for record in iterator:
-            self._process_record_safely(tr, record)
-
-    def _process_record_safely(self, tr, record):
-        # The per-record work lives in process_row(); the loop is only
-        # responsible for iteration, error accounting and commits. The private
-        # _process_record() also reports whether a brand new BO was created so
-        # that it can be rolled back on a ValidationError.
-        created = None
-        target_bo = None
-        try:
-            target_bo, created = self.process_row(tr, record)
-            if target_bo is undefined:
-                return
-            self._mark_as_processed(record, "PROCESSED")
-            self.processed_count += 1
-        except ValidationError:
-            # handled in subordinate methods
-            pass
-
-        except Exception as e:
-            self.failed_count += 1
-            if isinstance(e, AmbiguousProcessorError):
-                error_message = "%s: %s" % (type(e).__name__, e.message)
-                error_message += " Conflicting processors: %s" % e.matching_processors
-            else:
-                error_message = None
-                log_(traceback.format_exc(), VM.LOG_EXCEPTION, record)
-            self._mark_as_processed(record, "FAILED", error_message)
-            if error_message:
-                log_(error_message, VM.LOG_ERROR, record)
-            # Hook C: custom error handling.
-            self.on_record_failed(tr, record, e)
+        target_bo = self.get_target_bo(tr, source_record, processor_class)
+        if target_bo:
+            return target_bo, False
+        generate_key = self.generate_key if self.generate_key is not None else processor_class.generate_key()
+        target_type = getattr(processor_class.meta, "target_type", None) or self.target_type
+        return target_type.createBO(tr, generate_key), True
 
     def process_row(self, tr, record):
-        # type: (ApiTransaction, ApiBObject) -> ApiBObject
+        # type: (ApiTransaction, ApiBObject) -> RowResult
         """
-        Resolve (find-or-create) and map the target BO for a single staging
-        record, running the full processor lifecycle.
+        Pipeline for one staging record: prepare and filter the record, select
+        the processor, find or create the target BO and run the processor on it.
 
-        This is the per-record extension point of the mapping factory. The
-        surrounding :meth:`process_all` loop calls it for every record and takes
-        care of error accounting and commits, while :meth:`process_chained`
-        reuses it for chained relations.
-
-        Returns the resolved/mapped target BO, or :data:`undefined` when the
-        record was skipped (filtered out, no matching processor, or a skipped
-        update).
+        Returns ``RowResult.processed(target_bo, created)`` or
+        ``RowResult.skipped(reason)``; raises if the record fails. Also used by
+        :meth:`process_chained`. See :class:`AbstractFactory` for what
+        overriding this or one of its steps means.
         """
-        target_bo, created = self._process_record(tr, record)
-        return target_bo, created
+        source_record = self.resolve_source(tr, record)
+        if source_record is None:
+            return RowResult.skipped("prepare_source_record returned no record")
 
-    def _process_record(self, tr, record):
-        # type: (ApiTransaction, ApiBObject) -> tuple
-        """
-        Internal worker for :meth:`process_row` that additionally reports whether
-        the target BO was newly created.
-
-        Returns a ``(target_bo, created)`` tuple. ``target_bo`` is :data:`undefined`
-        when the record was skipped, in which case ``created`` is ``False``.
-        """
-        # Hook B: allow subclasses to mangle/enrich the raw staging record.
-        source_record = self.prepare_source_record(tr, self.get_source_bo(tr, record))
-        if source_record is None or source_record is undefined:
-            log_("Skipping record '%s' (prepare_source_record returned no record)." % record.getMoniker(), VM.LOG_DEBUG, record)
-            return undefined, False
-
-        # Hook C: per-record filter.
         if not self.should_process(tr, source_record):
-            log_("Skipping record '%s' (should_process returned False)." % record.getMoniker(), VM.LOG_DEBUG, record)
-            return undefined, False
+            return RowResult.skipped("should_process returned False")
 
-        processor_class = self._get_processor_class(tr, source_record)
+        processor_class = self.select_processor(tr, source_record)
         if not processor_class:
             log_("No processor class matched for record '%s'." % source_record.getMoniker(), VM.LOG_WARN, source_record)
-            return undefined, False
+            return RowResult.skipped("no processor class matched")
 
-        target_bo, created = self.get_or_create_target(tr, source_record, processor_class)
+        target_bo, created = self.resolve_target(tr, source_record, processor_class)
         if created:
             log_("Created new target object '%s' for record." % target_bo.getMoniker(), VM.LOG_DEBUG, record)
-            # Hook C: notify on creation.
             self.on_target_created(tr, target_bo, source_record)
+        elif self._skip_update(target_bo):
+            return RowResult.skipped("update of '%s' not allowed (ifUpdate)" % target_bo.getMoniker())
         else:
-            if self._skip_update(target_bo):
-                log_("Skipping update of '%s' for record '%s'." % (target_bo.getMoniker(), record.getMoniker()), VM.LOG_DEBUG, target_bo)
-                return undefined, False
-            # Hook C: notify on match.
             self.on_target_found(tr, target_bo, source_record)
 
-        # Hook A: route processor instantiation through the build hook.
-        processor_instance = self.build_processor(tr, processor_class, source_record, target_bo, is_create=created)
+        self.run_processor(tr, processor_class, source_record, target_bo, created)
+        return RowResult.processed(target_bo, created)
+
+    def resolve_source(self, tr, record):
+        # type: (ApiTransaction, ApiBObject) -> ApiBObject
+        """
+        Pipeline step: :meth:`get_source_bo` followed by the
+        :meth:`prepare_source_record` hook. Returns ``None`` if the record
+        should be skipped.
+        """
+        source_record = self.prepare_source_record(tr, self.get_source_bo(tr, record))
+        return None if source_record is undefined else source_record
+
+    def run_processor(self, tr, processor_class, source_record, target_bo, created):
+        # type: (ApiTransaction, type, ApiBObject, ApiBObject, bool) -> AbstractProcessor
+        """
+        Pipeline step: builds the processor (:meth:`build_processor` hook), runs
+        its lifecycle (``pre_process``, ``process``, ``post_process``) and
+        records the active keys for reconciliation. Returns the processor.
+
+        On a :class:`ValidationError` a newly created target BO is removed again
+        (its keys are not recorded); for an existing target the keys are
+        recorded so the reconciler does not deactivate it. The error is
+        re-raised; the error boundary counts and logs it.
+        """
+        processor = self.build_processor(tr, processor_class, source_record, target_bo, is_create=created)
         if self.lookup_cache is not None:
-            processor_instance.lookup_cache = self.lookup_cache
-        exc_occured = False
+            processor.lookup_cache = self.lookup_cache
         try:
-            processor_instance.pre_process()
-            processor_instance.process()
-            processor_instance.post_process()
-        except ValidationError as e:
-            exc_occured = True
-            if not created:
-                self.active_target_keys.update(processor_instance.get_active_keys())
-
-            if created and target_bo and target_bo is not undefined:
+            processor.pre_process()
+            processor.process()
+            processor.post_process()
+        except ValidationError:
+            if created:
                 target_bo.remove()
-
-            error_message = "%s: %s" % (type(e).__name__, e.message)
-            log_(error_message, VM.LOG_ERROR, record)
-
+            else:
+                self.active_target_keys.update(processor.get_active_keys())
             raise
-
-        finally:
-            if not (exc_occured and created):
-                self.active_target_keys.update(processor_instance.get_active_keys())
-
-        return target_bo, created
+        except:
+            self.active_target_keys.update(processor.get_active_keys())
+            raise
+        self.active_target_keys.update(processor.get_active_keys())
+        return processor
 
     def process_chained(self, context):
         # type: (ProcessingContext) -> ApiBObject
@@ -2008,51 +2118,45 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         Resolve (find-or-create) and map a single related target BO for a chained
         relationship, driven by the parent's source record.
 
-        Unlike :meth:`process_all`, this does not iterate a repository. It uses the
-        source BO provided by ``context`` (the parent processor's source record) as
-        the staging record, selects the appropriate processor class, finds or creates
-        the related target BO, runs the full processor lifecycle on it, and returns
-        the resolved target BO.
+        Unlike :meth:`process_all`, this does not iterate a repository. It runs
+        :meth:`process_row` with the source BO provided by ``context`` (the parent
+        processor's source record) as the staging record and returns the
+        resolved target BO. Exceptions propagate to the parent processor.
 
         Any objects touched while mapping the related BO are registered on the parent
         ``context`` so that reconciliation correctly treats them as active.
 
         Returns:
-            The resolved related target BO, or ``undefined`` if the record could not
-            be processed.
+            The resolved related target BO, or ``undefined`` if the record was
+            skipped.
         """
         assert self.is_chained, "process_chained() may only be called on a factory built via as_chained()."
 
         tr = context.get_transaction()
-        # Reuse the shared per-record logic. The parent's source record acts as
-        # the staging record here; process_row() handles preparation, filtering,
-        # find-or-create and the full processor lifecycle.
         # The chained factory borrows the parent's lookup cache (chunk mode), so
         # its lookups are cached and cleared together with the parent's.
         previous_cache = self.lookup_cache
         self.lookup_cache = getattr(context, "lookup_cache", None)
         try:
-            target_bo, _created = self.process_row(tr, context.get_source())
+            result = self.process_row(tr, context.get_source())
         finally:
             self.lookup_cache = previous_cache
-        if target_bo is undefined:
+        if not result.is_processed:
+            log_("Chained record skipped: %s" % result.reason, VM.LOG_DEBUG, context.get_source())
             return undefined
 
         # Propagate touched objects up to the parent context so the related BO (and
         # anything it touched) is counted as active during reconciliation. The keys
-        # were already collected onto self.active_target_keys by process_row().
-        context.add_touched_object(target_bo)
+        # were already collected onto self.active_target_keys by run_processor().
+        context.add_touched_object(result.target)
 
-        return target_bo
+        return result.target
 
     def _skip_update(self, target_bo):
         if target_bo.getBOFields().contains("ifUpdate"):
             return False if target_bo.getBOField("ifUpdate").getValue() else True
         else:
             return False
-
-    def _mark_as_processed(self, rec, status, msg=""):
-        pass
 
 class StagingRepository(AbstractRepository):
     """

@@ -89,10 +89,12 @@ allgemein vorladen. Dafür gibt es drei Wege:
 
 ## 3. Fehlerbehandlung im Chunk
 
-- **Pro Zeile:** `sp = tr.setSyncPoint()` vor der Zeile, bei einem Fehler
-  `tr.doRollBack(sp)` (Muster: `vm/ASM/interfaceGenericInput.py`). Das ersetzt
-  `target_bo.remove()` und nimmt auch Relationen und Links zurück. Die
-  Cache-Einträge der Zeile dabei mitverwerfen.
+- **Pro Zeile:** bleibt beim bewährten Mechanismus: erst alle Werte berechnen
+  (`map_value`), dann schreiben (`set_target_value`); bei einer
+  `ValidationError` wird ein neu angelegtes Ziel per `remove()` entfernt.
+  **Kein** `setSyncPoint`/`doRollBack` pro Zeile: Nach einem Rollback ist die
+  USM-Transaktion laut Beobachtung nicht mehr zu gebrauchen (es bräuchte eine
+  neue Transaktion), im Chunk-Modus wären alle offenen Zeilen betroffen.
 - **Pro Chunk:** Wenn der Commit scheitert, den Chunk zeilenweise mit Commit pro
   Zeile wiederholen, um die fehlerhafte Zeile zu isolieren.
 
@@ -199,6 +201,12 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
 - [ ] Wie die DB bei den Schlüsselattributen Groß-/Kleinschreibung behandelt
       (bestimmt die Normalisierungsfunktion).
 - [ ] Wie die Transaktion nach einem fehlgeschlagenen `doCommitResume` aussieht.
+- [ ] Randfälle der `ValidationError` (ohne Rollback nicht abgedeckt):
+      Objekte, die in `map_value` schon angelegt wurden (`on_not_found_create`,
+      `ChainedRelationField`), bleiben stehen, wenn ein späteres Feld scheitert;
+      eine `ValidationError` in `pre_process`/`post_process` lässt bei einem
+      bestehenden Ziel bereits gesetzte Werte stehen. Klären, ob das in der
+      Praxis vorkommt.
 
 ## Reihenfolge der Umsetzung
 
@@ -211,6 +219,12 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
        *Literale über `query_literal`/`string_literal` (USM `getAsQueryLiteral`) statt eigener `oql_str`; Match-/Relationsbedingungen via `equals_condition`.)*
 3. [ ] Tests für Chunk-Modus und `LookupCache` (Fake-Harness braucht
        `createIterator` mit `in()`, `hasNext`/`next`, `limitedTo`, `readIncrement`).
+       Außerdem: `getFunctionProvider().getAsQueryLiteral` in der Fake-VM,
+       `test_support.bootstrap()` reparieren (`VM` undefiniert), Tests auf
+       `RowResult`/`_handle_record` umstellen (statt `_process_record`,
+       `_process_row`, `_mark_as_processed`, Tupel-Rückgabe).
+       Fehlerpolitik testen (Feldfehler behält Zeile; ValidationError aus
+       `set_target_value` lässt die Zeile scheitern).
 4. [ ] Die RelationFields (und Chain-Factories) vorladen.
 5. [ ] Key-Blöcke für neue Objekte; `updateOnDatabase` für Reconciler und
        Statusmarkierung.
