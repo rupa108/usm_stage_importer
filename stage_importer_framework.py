@@ -1350,10 +1350,6 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
             self.active_target_keys.update(processor.get_active_keys())
         return target_bo
 
-    def _process_row(self, tr, row_bo):
-        """Deprecated alias for :meth:`process_row`, kept for backward compatibility."""
-        return self.process_row(tr, row_bo)
-
     def get_summary(self):
         return "Processed relationship links: %d\nFailed rows: %d" % (self.processed_count, self.failed_count)
 
