@@ -90,27 +90,241 @@ def log_(message, level, bo=None):
     VM.persistentLogMessage(__LOG_DOMAIN__, message, None, None, bo, level, False)
 
 
-def get_bo(tr, bo_type, condition, trl_type=VM.TRL_CURRENT, strict=False): # pyright: ignore[reportUndefinedVariable]
-    # type: (ApiTransaction, ApiBOType, str, int, bool) -> ApiBObject
+def get_bo(tr, bo_type, condition, trl_type=VM.TRL_CURRENT, strict=False, cache=None): # pyright: ignore[reportUndefinedVariable]
+    # type: (ApiTransaction, ApiBOType, str, int, bool, LookupCache) -> ApiBObject
     """
     Finds a business object by type and condition, returning the first match.
     If strict is True, raises an exception if more than one object matches.
+
+    Objects newly created in the transaction are always checked first. If a
+    :class:`LookupCache` is given, database lookups are answered from it when
+    possible and their results are recorded in it (chunk mode only).
     """
     result = None
 
     bos = bo_type.createFilterForNewObjects(tr, condition)
 
-    if bos.isEmpty():
-        find_result = bo_type.find(tr, condition, trl_type)
-        if strict and find_result.isMore():
-            bot_name = bo_type.getName()
-            raise MultipleRecordsFoundError("Found multiple %s objects for condition '%s'." % (bot_name, condition))
-        else:
-            result = find_result.getBObject()
+    if not bos.isEmpty():
+        return bos.get(0)
+
+    entry = cache.get(bo_type, condition, trl_type) if cache is not None else None
+    if entry is not None:
+        result, is_more = entry
+        if is_more:
+            if strict:
+                bot_name = bo_type.getName()
+                raise MultipleRecordsFoundError("Found multiple %s objects for condition '%s'." % (bot_name, condition))
+            # The cache does not keep a representative for ambiguous results.
+            result = bo_type.find(tr, condition, trl_type).getBObject()
+        return result
+
+    find_result = bo_type.find(tr, condition, trl_type)
+    is_more = find_result.isMore()
+    if cache is not None:
+        cache.record_find(bo_type, condition, trl_type,
+                          None if is_more else find_result.getBObject(), is_more)
+    if strict and is_more:
+        bot_name = bo_type.getName()
+        raise MultipleRecordsFoundError("Found multiple %s objects for condition '%s'." % (bot_name, condition))
     else:
-        result = bos.get(0)
+        result = find_result.getBObject()
 
     return result
+
+
+def _get_bo_strict(tr, bo_type, condition, cache=None, **kwargs):
+    """``get_bo(..., strict=True)`` that passes ``cache`` only when one is active."""
+    if cache is not None:
+        kwargs["cache"] = cache
+    return get_bo(tr, bo_type, condition, strict=True, **kwargs)
+
+
+def query_literal(value, function_provider=None):
+    # type: (Any, Any) -> str
+    """
+    Python/Java value -> OQL literal, produced by USM itself via
+    ``ApiFunctionProvider.getAsQueryLiteral`` (escapes ``'`` and ``\\``).
+
+    The literal follows the type of the *value*, not of the attribute:
+    strings are quoted, numbers/booleans/dates are not. To compare against a
+    string attribute regardless of the value's type, pass ``unicode(value)``
+    (see :func:`string_literal`).
+
+    ``function_provider`` may be passed in to avoid fetching it repeatedly.
+    """
+    provider = function_provider if function_provider is not None else VM.getFunctionProvider()
+    return provider.getAsQueryLiteral(value)
+
+
+def string_literal(value, function_provider=None):
+    # type: (Any, Any) -> str
+    """
+    Quoted OQL string literal for ``unicode(value)``.
+
+    Keeps the previous ``"attr == '%s'"`` semantics (the value is always
+    compared as a string, ``None`` becomes ``'None'``) but escapes the value
+    correctly.
+    """
+    if not isinstance(value, basestring):
+        value = unicode(value)
+    return query_literal(value, function_provider)
+
+
+def equals_condition(attr_name, value):
+    # type: (str, Any) -> str
+    """``attr_name == '<value>'`` with the value escaped as a string literal."""
+    return "%s == %s" % (attr_name, string_literal(value))
+
+
+def chunked(iterator, chunk_size):
+    """
+    Yields lists of up to ``chunk_size`` records from ``iterator``.
+
+    If the iterator is an ApiBOIterator, its read increment is aligned to the
+    chunk size so that one chunk is read with as few database reads as possible.
+    """
+    if hasattr(iterator, "readIncrement"):
+        iterator.readIncrement(chunk_size)
+    chunk = []
+    for record in iterator:
+        chunk.append(record)
+        if len(chunk) >= chunk_size:
+            yield chunk
+            chunk = []
+    if chunk:
+        yield chunk
+
+
+class LookupCache(object):
+    """
+    Per-chunk cache for single-object lookups done via :func:`get_bo`.
+
+    Entries are keyed by ``(BO type name, condition string, TRL type)`` and hold
+    a tuple ``(bo_or_None, is_more)``. The cache only answers *database*
+    lookups; objects newly created in the transaction are still found by
+    :func:`get_bo` via ``createFilterForNewObjects`` before the cache is asked.
+
+    The cache must be cleared after every commit (see
+    :meth:`AbstractFactory._process_in_chunks`).
+    """
+
+    #: Maximum number of values in one ``in()`` prefetch query.
+    #: ANNAHME: no documented limit for USM; kept below Oracle's 1000.
+    IN_BATCH_SIZE = 500
+
+    def __init__(self):
+        self._entries = {}
+        self.hits = 0
+        self.finds = 0
+        self.prefetch_queries = 0
+        self.prefetched = 0
+
+    @staticmethod
+    def _key(bo_type, condition, trl_type):
+        return (bo_type.getName(), condition, trl_type)
+
+    def get(self, bo_type, condition, trl_type):
+        """Returns ``(bo_or_None, is_more)`` or ``None`` if nothing is cached."""
+        entry = self._entries.get(self._key(bo_type, condition, trl_type))
+        if entry is not None:
+            self.hits += 1
+        return entry
+
+    def put(self, bo_type, condition, trl_type, bo, is_more=False):
+        self._entries[self._key(bo_type, condition, trl_type)] = (bo, is_more)
+
+    def record_find(self, bo_type, condition, trl_type, bo, is_more):
+        """Stores the result of a database ``find`` done by :func:`get_bo`."""
+        self.finds += 1
+        self.put(bo_type, condition, trl_type, bo, is_more)
+
+    def contains(self, bo_type, condition, trl_type):
+        return self._key(bo_type, condition, trl_type) in self._entries
+
+    def clear(self):
+        self._entries.clear()
+
+    def prefetch_equal(self, tr, bo_type, attr_name, values, trl_type, condition_builder):
+        # type: (ApiTransaction, ApiBOType, str, list, int, Callable) -> None
+        """
+        Loads the objects for many ``attr_name == value`` lookups with ``in()``
+        queries and stores the results under the exact condition string that
+        ``condition_builder(attr_name, value)`` produces, so later
+        :func:`get_bo` calls with that condition are cache hits.
+
+        The database may compare more loosely than Python (case, trailing
+        blanks, collation). Results are therefore only stored when they are
+        unambiguous on the Python side:
+
+        * a value is stored as found only if every returned row that folds to
+          the same lower-cased/stripped key matches it exactly;
+        * a value is stored as "not found" only if every returned row matched
+          one of the requested values exactly and no returned row folds to the
+          same key (e.g. ``'a'`` requested, ``'A'`` found).
+
+        ANNAHME: The database is at most as loose as lower-casing and stripping
+        (e.g. no accent-insensitive collation).
+
+        Everything else is left to the regular ``find`` in :func:`get_bo`.
+
+        The ``in()`` query compares the values as strings (like
+        :func:`equals_condition`), so ``condition_builder`` must build string
+        comparisons as well.
+        """
+        pending = {}
+        for value in values:
+            if value is None or value is undefined:
+                continue
+            text = unicode(value)
+            if not text:
+                continue
+            condition = condition_builder(attr_name, value)
+            if self.contains(bo_type, condition, trl_type):
+                continue
+            pending[text] = condition
+
+        texts = sorted(pending.keys())
+        provider = VM.getFunctionProvider() if texts else None
+        for start in range(0, len(texts), self.IN_BATCH_SIZE):
+            part = texts[start:start + self.IN_BATCH_SIZE]
+            requested = set(part)
+            query = "in(%s, %s)" % (attr_name, ", ".join([string_literal(t, provider) for t in part]))
+
+            found = {}
+            folded_counts = {}
+            unexplained = False
+            iterator = bo_type.createIterator(tr, query)
+            iterator.limitedTo(trl_type)
+            iterator.readIncrement(self.IN_BATCH_SIZE)
+            self.prefetch_queries += 1
+            while iterator.hasNext():
+                bo = iterator.next()
+                raw = bo.getBOField(attr_name).getValue()
+                text = unicode(raw) if raw is not None else u""
+                folded = text.strip().lower()
+                folded_counts[folded] = folded_counts.get(folded, 0) + 1
+                if text in requested:
+                    found.setdefault(text, []).append(bo)
+                else:
+                    unexplained = True
+
+            for text in part:
+                condition = pending[text]
+                bos = found.get(text)
+                folded_count = folded_counts.get(text.strip().lower(), 0)
+                if bos:
+                    if folded_count != len(bos):
+                        continue  # looser DB match possible -> let find() decide
+                    is_more = len(bos) > 1
+                    self.put(bo_type, condition, trl_type, None if is_more else bos[0], is_more)
+                    self.prefetched += 1
+                elif not unexplained and folded_count == 0:
+                    self.put(bo_type, condition, trl_type, None, False)
+                    self.prefetched += 1
+
+    def get_summary(self):
+        return ("cache hits: %d, finds: %d, prefetch queries: %d, prefetched lookups: %d"
+                % (self.hits, self.finds, self.prefetch_queries, self.prefetched))
 
 def link_nm(source, target, rel_name, **kwargs):
     # type: (ApiBObject, ApiBObject, str, **Any) -> ApiBObject
@@ -344,6 +558,9 @@ class AbstractProcessor(object):
     """Base class for processing a single record and tracking touched objects."""
     __metaclass__ = AbstractProcessorMetaclass
 
+    #: Set by the factory in chunk mode (see :class:`LookupCache`).
+    lookup_cache = None
+
     def __init__(self, tr, source_bo, target_bo, **kwargs):
         self.transaction = tr
         self.source = source_bo
@@ -415,6 +632,9 @@ class AbstractFactory(object):
     """
     __metaclass__ = ABCMeta
 
+    #: Active only while :meth:`process_all` runs in chunk mode.
+    lookup_cache = None
+
     def __init__(self, source_repository, default_processor_class=None, rules=None):
         # type: (AbstractRepository, AbstractProcessor, List[Callable]) -> None
         self._check_constructor_args(source_repository=source_repository, default_processor_class=default_processor_class, rules=rules)
@@ -447,8 +667,57 @@ class AbstractFactory(object):
         Contains the main loop that iterates over all records from the
         repository, delegating the per-record work to :meth:`process_row` and
         taking care of error accounting and batch commits.
+
+        Concrete factories of this module additionally accept ``chunk_size``
+        (see :meth:`_process_in_chunks`).
         """
         raise NotImplementedError("Subclasses must implement process_all()")
+
+    def prefetch(self, tr, chunk):
+        # type: (ApiTransaction, list) -> None
+        """
+        Hook called once per chunk before its records are processed. Override
+        to load the objects the chunk will look up into ``self.lookup_cache``.
+
+        The base implementation does nothing: lookups are then only cached
+        after their first ``find`` within the chunk.
+        """
+        pass
+
+    def _process_in_chunks(self, tr, iterator, chunk_size, process_one):
+        # type: (ApiTransaction, Any, int, Callable) -> None
+        """
+        Chunk-oriented main loop: read ``chunk_size`` records, prefetch,
+        process every record with ``process_one(tr, record)``, commit, clear
+        the lookup cache.
+
+        The transaction is committed after every chunk with
+        ``tr.doCommitResume()``; ``commitedAfter`` is not used in this mode.
+        """
+        self.lookup_cache = LookupCache()
+        exhausted = False
+        try:
+            for chunk in chunked(iterator, chunk_size):
+                try:
+                    self.prefetch(tr, chunk)
+                except Exception as e:
+                    # Prefetching is an optimization only; fall back to find().
+                    log_("Prefetch failed for chunk, falling back to single lookups: %s" % e, VM.LOG_WARN)
+                    log_(traceback.format_exc(), VM.LOG_EXCEPTION)
+                for record in chunk:
+                    process_one(tr, record)
+                tr.doCommitResume()
+                self.lookup_cache.clear()
+                log_("Chunk of %d records committed." % len(chunk), VM.LOG_DEBUG)
+            exhausted = True
+        finally:
+            if not exhausted and hasattr(iterator, "abort"):
+                try:
+                    iterator.abort()
+                except:
+                    log_(traceback.format_exc(), VM.LOG_EXCEPTION)
+            log_("%s lookup statistics: %s" % (type(self).__name__, self.lookup_cache.get_summary()), VM.LOG_INFO)
+            self.lookup_cache = None
 
     @abstractmethod
     def process_row(self, tr, row_bo):
@@ -659,6 +928,11 @@ class ProcessingContext(object):
     def get_transaction(self):
         return self.processor.transaction
     transaction = property(get_transaction)
+
+    @property
+    def lookup_cache(self):
+        """The factory's :class:`LookupCache` in chunk mode, otherwise ``None``."""
+        return getattr(self.processor, "lookup_cache", None)
 
     @property
     def is_create(self):
@@ -975,7 +1249,8 @@ class RelationField(AbstractField):
         tr = context.transaction
         trl_type = type(context.processor).meta.trl_type
 
-        related_bo = get_bo(tr, self.target_type, condition, trl_type=trl_type, strict=True)
+        related_bo = _get_bo_strict(tr, self.target_type, condition,
+                                    getattr(context, "lookup_cache", None), trl_type=trl_type)
 
         if not related_bo and lookup_value and  self.on_not_found_create:
             related_bo = self._create_related_bo(context, lookup_value)
@@ -1198,7 +1473,7 @@ class RelationshipProcessor(AbstractProcessor):
     def rel_attr_name(cls): pass
 
 class _RulesMixin(object):
-    def _get_processor_class(self, tr, staging_record):
+    def _get_processor_class(self, tr, staging_record, log=True):
         matching_classes = [p_class for matcher, p_class in self.rules if matcher(staging_record)]
 
         if len(matching_classes) > 1:
@@ -1209,7 +1484,7 @@ class _RulesMixin(object):
 
         processor_class = matching_classes[0] if matching_classes else self.default_processor_class
 
-        if processor_class:
+        if processor_class and log:
             log_("Selected processor '%s' for record." % processor_class.__name__, VM.LOG_FINE, staging_record)
 
         return processor_class
@@ -1256,38 +1531,50 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
             assert issubclass(cls, AbstractProcessor), "Processor class must be a subclass of AbstractProcessor"
 
 
-    def process_all(self, tr, commit_batch_size=None):
+    def process_all(self, tr, commit_batch_size=None, chunk_size=None):
         """
         Executes the relationship import process.
+
+        With ``chunk_size`` the rows are processed chunk-wise: lookups are
+        cached per chunk and the transaction is committed after each chunk
+        (see :meth:`AbstractFactory._process_in_chunks`).
         """
         log_("--- Starting Relationship Import Phase ---", VM.LOG_INFO)
 
-        for row_bo in self.repository.get_unprocessed_records(tr):
+        iterator = self.repository.get_unprocessed_records(tr)
+        if chunk_size:
+            self._process_in_chunks(tr, iterator, chunk_size, self._process_row_safely)
+            return
 
-            try:
-                self.process_row(tr, row_bo)
-            except Exception as e:
-                self.failed_count += 1
-                if isinstance(e, AmbiguousProcessorError):
-                    error_message = "%s: %s" % (type(e).__name__, e.message)
-                    error_message += " Conflicting processors: %s" % e.matching_processors
-                elif isinstance(e, ValidationError):
-                    error_message = "%s: %s" % (type(e).__name__, e.message)
-                else:
-                    error_message = str(e)
-                log_(error_message, VM.LOG_ERROR, row_bo)
-                # Hook C: custom error handling.
-                self.on_record_failed(tr, row_bo, e)
-            except:
-                log_("Failed to process %s" % row_bo.getMoniker(), VM.LOG_ERROR, row_bo)
-                log_(traceback.format_exc(), VM.LOG_EXCEPTION, row_bo)
-                self.failed_count += 1
+        for row_bo in iterator:
+            self._process_row_safely(tr, row_bo)
+
+    def _process_row_safely(self, tr, row_bo):
+        """Body of the main loop: processes one row and accounts for errors."""
+        try:
+            self.process_row(tr, row_bo)
+        except Exception as e:
+            self.failed_count += 1
+            if isinstance(e, AmbiguousProcessorError):
+                error_message = "%s: %s" % (type(e).__name__, e.message)
+                error_message += " Conflicting processors: %s" % e.matching_processors
+            elif isinstance(e, ValidationError):
+                error_message = "%s: %s" % (type(e).__name__, e.message)
             else:
-                self.processed_count += 1
+                error_message = str(e)
+            log_(error_message, VM.LOG_ERROR, row_bo)
+            # Hook C: custom error handling.
+            self.on_record_failed(tr, row_bo, e)
+        except:
+            log_("Failed to process %s" % row_bo.getMoniker(), VM.LOG_ERROR, row_bo)
+            log_(traceback.format_exc(), VM.LOG_EXCEPTION, row_bo)
+            self.failed_count += 1
+        else:
+            self.processed_count += 1
 
     def get_source_condition(self, tr, row_bo):
         cls = type(self)
-        source_condition = "%s == '%s'" % (
+        source_condition = equals_condition(
             cls.source_bo_key_attribute,
             row_bo.getBOField(cls.stage_bo_source_attribute).getValue()
         )
@@ -1295,7 +1582,7 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
 
     def get_target_condition(self, tr, row_bo):
         cls = type(self)
-        target_condition = "%s == '%s'" % (
+        target_condition = equals_condition(
             cls.target_bo_key_attribute,
             row_bo.getBOField(cls.stage_bo_target_attribute).getValue()
         )
@@ -1303,13 +1590,13 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
 
     def get_source_bo(self, tr, row_bo):
         source_condition = self.get_source_condition(tr, row_bo)
-        source_bo = get_bo(tr, self.source_bo_type, source_condition, strict=True)
+        source_bo = _get_bo_strict(tr, self.source_bo_type, source_condition, self.lookup_cache)
 
         return source_bo
 
     def get_target_bo(self, tr, row_bo):
         target_condition = self.get_target_condition(tr, row_bo)
-        target_bo = get_bo(tr, self.target_bo_type, target_condition, strict=True)
+        target_bo = _get_bo_strict(tr, self.target_bo_type, target_condition, self.lookup_cache)
 
         return target_bo
 
@@ -1340,6 +1627,8 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
         ProcessorClass = self._get_processor_class(tr, row_bo)
         # Hook A: route processor instantiation through the build hook.
         processor = self.build_processor(tr, ProcessorClass, source_bo, target_bo, row_bo=row_bo)
+        if self.lookup_cache is not None:
+            processor.lookup_cache = self.lookup_cache
         try:
             processor.pre_process()
             processor.process()
@@ -1393,6 +1682,10 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
             The signature of the matcher function should be:
             `matcher(staging_record: Any) -> bool`
     """
+    #: Prefetch match keys that have a ``processor_func`` (see :meth:`prefetch`).
+    #: Only enable if those functions are free of side effects.
+    prefetch_processed_match_keys = False
+
     def __init__(self, repository, default_processor_class=None, target_bo_name=None, source_key=None, target_key=None, rules=None):
         # type: (AbstractRepository, AbstractProcessor, str, str, str, List[Tuple]) -> None
         super(MappingProcessorFactory, self).__init__(repository, default_processor_class=default_processor_class, rules=rules)
@@ -1454,12 +1747,77 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
     def get_source_bo(self, tr, row_bo):
         return row_bo
 
-    def get_target_bo(self, tr, row_bo, processor_class):
+    def _get_match_spec(self, processor_class):
+        """Returns ``(match_key_field, source_key, target_key, target_type)`` for a processor class."""
         match_key_field = processor_class.get_match_key() or self.match_key_field
         source_key = match_key_field.source_field if match_key_field else self.source_key
         target_key = match_key_field.target_field if match_key_field else self.target_key
         target_type = getattr(processor_class.meta, "target_type", None) or self.target_type
+        return match_key_field, source_key, target_key, target_type
 
+    @staticmethod
+    def _match_condition(target_key, key_value):
+        """The condition used to find the target BO. Prefetching relies on the exact same string."""
+        return equals_condition(target_key, key_value)
+
+    def get_target_bo(self, tr, row_bo, processor_class):
+        match_key_field, source_key, target_key, target_type = self._get_match_spec(processor_class)
+        key_value = self._get_match_key_value(tr, row_bo, match_key_field, source_key, target_key)
+        assert key_value, "Data source contains invalid key value '%s' in '%s'." % (key_value, source_key)
+        condition = self._match_condition(target_key, key_value)
+        trl_type = processor_class.meta.trl_type
+        target_bo = _get_bo_strict(tr, target_type, condition, self.lookup_cache, trl_type=trl_type)
+
+        return target_bo
+
+    def prefetch(self, tr, chunk):
+        # type: (ApiTransaction, list) -> None
+        """
+        Loads the target BOs of all records in ``chunk`` with ``in()`` queries
+        (one per target type/key attribute/TRL and 500 values) into the lookup
+        cache, so that :meth:`get_target_bo` needs no ``find`` for them.
+
+        The match key is computed from the raw record (``get_source_bo``), not
+        from the result of :meth:`prepare_source_record`. If that hook changes
+        the key, the lookup simply falls back to ``find``.
+
+        Match keys with a ``processor_func`` are only prefetched if
+        :attr:`prefetch_processed_match_keys` is ``True``, because the function
+        then runs twice per record (here and in :meth:`get_target_bo`) and
+        must be free of side effects.
+        """
+        cache = self.lookup_cache
+        if cache is None:
+            return
+        groups = {}
+        for record in chunk:
+            try:
+                source_record = self.get_source_bo(tr, record)
+                processor_class = self._get_processor_class(tr, source_record, log=False)
+                if not processor_class:
+                    continue
+                match_key_field, source_key, target_key, target_type = self._get_match_spec(processor_class)
+                if (match_key_field and match_key_field.processor_func
+                        and not self.prefetch_processed_match_keys):
+                    continue
+                key_value = self._get_match_key_value(tr, source_record, match_key_field, source_key, target_key)
+            except Exception as e:
+                # The record will fail (or succeed) again in process_row(); not our business here.
+                log_("Prefetch skipped record: %s" % e, VM.LOG_FINER, record)
+                continue
+            if not key_value:
+                continue
+            trl_type = processor_class.meta.trl_type
+            group_key = (target_type.getName(), target_key, trl_type)
+            if group_key not in groups:
+                groups[group_key] = (target_type, [])
+            groups[group_key][1].append(key_value)
+
+        for (_name, target_key, trl_type), (target_type, values) in groups.items():
+            cache.prefetch_equal(tr, target_type, target_key, values, trl_type, self._match_condition)
+
+    def _get_match_key_value(self, tr, row_bo, match_key_field, source_key, target_key):
+        """Reads the match key value from the record, applying the match key's processor_func."""
         key_value = row_bo.getBOField(source_key).getValue()
 
         # Apply field processing if the match_key field has a processor_func
@@ -1487,14 +1845,10 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
                     pass  # Not needed during lookup
 
             context = MinimalContext(tr, row_bo, source_key, target_key)
+            context.lookup_cache = self.lookup_cache
             # Use the field's get_processed_value method instead of calling processor_func directly
             key_value = match_key_field.get_processed_value(context)
-        assert key_value, "Data source contains invalid key value '%s' in '%s'." % (key_value, source_key)
-        condition = "%s == '%s'" % (target_key, key_value)
-        trl_type = processor_class.meta.trl_type
-        target_bo = get_bo(tr, target_type, condition, trl_type=trl_type, strict=True)
-
-        return target_bo
+        return key_value
 
     def get_or_create_target(self, tr, staging_record, processor_class):
         target_bo = self.get_target_bo(tr, staging_record, processor_class)
@@ -1508,41 +1862,62 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
 
         return target_bo, created
 
-    def process_all(self, tr, commit_batch_size=None):
+    def process_all(self, tr, commit_batch_size=None, chunk_size=None):
+        """
+        Processes all records of the repository.
+
+        Without ``chunk_size`` the records are processed one by one and the
+        iterator commits every ``commit_batch_size`` records (``commitedAfter``).
+
+        With ``chunk_size`` the records are processed chunk-wise: the target
+        BOs of a chunk are prefetched (:meth:`prefetch`), lookups are cached,
+        and the transaction is committed after each chunk.
+        ``commit_batch_size`` is ignored in this mode.
+        """
         iterator = self.repository.get_unprocessed_records(tr)
+        if chunk_size:
+            if commit_batch_size:
+                log_("commit_batch_size=%s is ignored, committing after each chunk of %s records."
+                     % (commit_batch_size, chunk_size), VM.LOG_INFO)
+            self._process_in_chunks(tr, iterator, chunk_size, self._process_record_safely)
+            return
+
         if commit_batch_size:
             iterator.commitedAfter(commit_batch_size)
 
         for record in iterator:
-            # The per-record work lives in process_row(); the loop is only
-            # responsible for iteration, error accounting and commits. The private
-            # _process_record() also reports whether a brand new BO was created so
-            # that it can be rolled back on a ValidationError.
-            created = None
-            target_bo = None
-            try:
-                target_bo, created = self.process_row(tr, record)
-                if target_bo is undefined:
-                    continue
-                self._mark_as_processed(record, "PROCESSED")
-                self.processed_count += 1
-            except ValidationError:
-                # handled in subordinate methods
-                pass
+            self._process_record_safely(tr, record)
 
-            except Exception as e:
-                self.failed_count += 1
-                if isinstance(e, AmbiguousProcessorError):
-                    error_message = "%s: %s" % (type(e).__name__, e.message)
-                    error_message += " Conflicting processors: %s" % e.matching_processors
-                else:
-                    error_message = None
-                    log_(traceback.format_exc(), VM.LOG_EXCEPTION, record)
-                self._mark_as_processed(record, "FAILED", error_message)
-                if error_message:
-                    log_(error_message, VM.LOG_ERROR, record)
-                # Hook C: custom error handling.
-                self.on_record_failed(tr, record, e)
+    def _process_record_safely(self, tr, record):
+        # The per-record work lives in process_row(); the loop is only
+        # responsible for iteration, error accounting and commits. The private
+        # _process_record() also reports whether a brand new BO was created so
+        # that it can be rolled back on a ValidationError.
+        created = None
+        target_bo = None
+        try:
+            target_bo, created = self.process_row(tr, record)
+            if target_bo is undefined:
+                return
+            self._mark_as_processed(record, "PROCESSED")
+            self.processed_count += 1
+        except ValidationError:
+            # handled in subordinate methods
+            pass
+
+        except Exception as e:
+            self.failed_count += 1
+            if isinstance(e, AmbiguousProcessorError):
+                error_message = "%s: %s" % (type(e).__name__, e.message)
+                error_message += " Conflicting processors: %s" % e.matching_processors
+            else:
+                error_message = None
+                log_(traceback.format_exc(), VM.LOG_EXCEPTION, record)
+            self._mark_as_processed(record, "FAILED", error_message)
+            if error_message:
+                log_(error_message, VM.LOG_ERROR, record)
+            # Hook C: custom error handling.
+            self.on_record_failed(tr, record, e)
 
     def process_row(self, tr, record):
         # type: (ApiTransaction, ApiBObject) -> ApiBObject
@@ -1601,6 +1976,8 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
 
         # Hook A: route processor instantiation through the build hook.
         processor_instance = self.build_processor(tr, processor_class, source_record, target_bo, is_create=created)
+        if self.lookup_cache is not None:
+            processor_instance.lookup_cache = self.lookup_cache
         exc_occured = False
         try:
             processor_instance.pre_process()
@@ -1650,7 +2027,14 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         # Reuse the shared per-record logic. The parent's source record acts as
         # the staging record here; process_row() handles preparation, filtering,
         # find-or-create and the full processor lifecycle.
-        target_bo, _created = self.process_row(tr, context.get_source())
+        # The chained factory borrows the parent's lookup cache (chunk mode), so
+        # its lookups are cached and cleared together with the parent's.
+        previous_cache = self.lookup_cache
+        self.lookup_cache = getattr(context, "lookup_cache", None)
+        try:
+            target_bo, _created = self.process_row(tr, context.get_source())
+        finally:
+            self.lookup_cache = previous_cache
         if target_bo is undefined:
             return undefined
 
@@ -1742,10 +2126,13 @@ class ImportOrchestrator(object):
             assert isinstance(r, AbstractReconciler)
         self.transaction = tr if tr else transaction  # type: ignore
 
-    def run(self, commit_batch_size=None):
+    def run(self, commit_batch_size=None, chunk_size=None):
         """
         Runs the import process using the provided factories and reconciles
         the target records if any reconcilers are defined.
+
+        With ``chunk_size`` the factories process their records chunk-wise
+        (prefetch, per-record logic, one commit per chunk).
         """
         log_("--- Starting Import Orchestrator ---", VM.LOG_INFO)
         active_target_keys = set()
@@ -1753,7 +2140,10 @@ class ImportOrchestrator(object):
 
         try:
             for factory in self.factories:
-                factory.process_all(tr, commit_batch_size)
+                if chunk_size:
+                    factory.process_all(tr, commit_batch_size, chunk_size=chunk_size)
+                else:
+                    factory.process_all(tr, commit_batch_size)
                 active_target_keys.update(factory.active_target_keys)
             tr.doCommitResume()
         except:
