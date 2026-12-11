@@ -19,11 +19,18 @@ structure. It is built on several core principles:
 """
 from abc import ABCMeta, abstractmethod, abstractproperty
 import copy
-from de.usu.s3.api import ApiBObject, ApiTransaction, ApiBOType # type: ignore
+from de.usu.s3.api import Application, ApiBObject, ApiTransaction, ApiBOType # type: ignore
 from vm.core.api import From, Import
 S3ConversionException = From("de.usu.s3.exception").Import ("S3ConversionException")
+try:
+    from vm.core.api import getVM as _get_vm, getTransaction as _get_transaction
+except ImportError:
+    # ANNAHME: vm.core.api provides getVM/getTransaction (USM 5.3 reference).
+    # Without them the VM/transaction proxies are used, which is slower but correct.
+    _get_vm = _get_transaction = None
 from typing import Any, List, Tuple, Callable
 import sys
+import threading
 import traceback
 
 # needed for deepcopy on meta in meta class
@@ -34,6 +41,7 @@ if "VM" not in globals():
     global VM
 
 __LOG_DOMAIN__ = "Importer"
+_LOG_LEVEL = None
 undefined = object()
 CLEAR_LINK = object()
 # ==============================================================================
@@ -69,6 +77,83 @@ class ProgrammingError(Exception):
 # 1. HELPER FUNCTIONS
 # ==============================================================================
 
+# Constants of de.usu.s3.api.Application (``public static final``). Inside a USM
+# library ``VM`` is a proxy (vm.core.upperframe) that walks the whole Python
+# stack on every ``VM.x`` access; reading the constants from the Java class
+# avoids that.
+LOG_EXCEPTION = Application.LOG_EXCEPTION
+LOG_ERROR = Application.LOG_ERROR
+LOG_WARN = Application.LOG_WARN
+LOG_INFO = Application.LOG_INFO
+LOG_CONFIG = Application.LOG_CONFIG
+LOG_DEBUG = Application.LOG_DEBUG
+LOG_FINE = Application.LOG_FINE
+LOG_FINER = Application.LOG_FINER
+LOG_FINEST = Application.LOG_FINEST
+TRL_CURRENT = Application.TRL_CURRENT
+TRL_HISTORIC = Application.TRL_HISTORIC
+TRL_ALL = Application.TRL_ALL
+
+_LEVEL_NAMES = {LOG_INFO: "INFO", LOG_WARN: "WARNING", LOG_ERROR: "ERROR", LOG_DEBUG: "DEBUG",
+                LOG_EXCEPTION: "EXCEPTION", LOG_FINER: "DEBUG_DETAIL", LOG_FINEST: "TRACE"}
+_CONSOLE_LEVELS = frozenset([LOG_INFO, LOG_WARN, LOG_ERROR, LOG_EXCEPTION])
+
+_bound = threading.local()
+
+
+def _resolve_vm():
+    """The real Application object behind the ``VM`` builtin (one stack walk)."""
+    if _get_vm is not None:
+        try:
+            return _get_vm()
+        except NameError:
+            pass
+    return VM
+
+
+def _resolve_transaction():
+    """The real transaction behind the ``transaction`` builtin (one stack walk)."""
+    if _get_transaction is not None:
+        try:
+            return _get_transaction()
+        except NameError:
+            pass
+    return transaction  # type: ignore
+
+
+def _vm():
+    """``VM`` for framework code: the object bound by :class:`bound_vm`, or the
+    ``VM`` builtin (slow proxy inside a USM library) if nothing is bound."""
+    vm = getattr(_bound, "vm", None)
+    return vm if vm is not None else VM
+
+
+class bound_vm(object):
+    """
+    Resolves ``VM`` once and binds it to the current thread while the block
+    runs, so framework code does not walk the Python stack on every ``VM``
+    access::
+
+        with bound_vm():
+            ...
+
+    :meth:`AbstractFactory.process_all`, :meth:`Reconciler.run` and
+    :meth:`ImportOrchestrator.run` bind it themselves. Nested blocks keep the
+    outer binding. The binding is per thread because the library module is
+    shared by all sessions of the server.
+    """
+
+    def __enter__(self):
+        self._previous = getattr(_bound, "vm", None)
+        if self._previous is None:
+            _bound.vm = _resolve_vm()
+        return _bound.vm
+
+    def __exit__(self, exc_type, exc_value, exc_tb):
+        _bound.vm = self._previous
+        return False
+
+
 def yesterday():
     # TBD
     pass
@@ -77,60 +162,103 @@ def set_log_domain(log_domain):
     global __LOG_DOMAIN__
     __LOG_DOMAIN__ = log_domain
 
+def set_log_level(level):
+    """
+    Framework-side log threshold: messages less important than ``level``
+    (e.g. ``LOG_INFO``) are dropped before they reach USM. ``None`` (the
+    default) passes everything on; the persistent log setting of USM decides.
+
+    Like :func:`set_log_domain` this is a module setting, shared by all
+    sessions of the server.
+    """
+    global _LOG_LEVEL
+    _LOG_LEVEL = level
+
+
 def log_(message, level, bo=None):
     # type: (str, int, ApiBObject) -> None
     """
     A centralized logging function that prints to the console for high-level
     messages and writes to the persistent log for all levels.
+
+    Levels follow USM: a smaller number is more important (LOG_EXCEPTION = 0
+    ... LOG_FINEST = 7); see :func:`set_log_level`.
     """
-    level_map = {VM.LOG_INFO: "INFO", VM.LOG_WARN: "WARNING", VM.LOG_ERROR: "ERROR", VM.LOG_DEBUG: "DEBUG", VM.LOG_EXCEPTION: "EXCEPTION", VM.LOG_FINER: "DEBUG_DETAIL", VM.LOG_FINEST: "TRACE"}
+    if _LOG_LEVEL is not None and level > _LOG_LEVEL:
+        return
 
-    if level in [VM.LOG_INFO, VM.LOG_WARN, VM.LOG_ERROR, VM.LOG_EXCEPTION]:
-        print "%s: %s" % (level_map.get(level, "LOG"), message) # type: ignore
+    if level in _CONSOLE_LEVELS:
+        print "%s: %s" % (_LEVEL_NAMES.get(level, "LOG"), message) # type: ignore
 
-    VM.persistentLogMessage(__LOG_DOMAIN__, message, None, None, bo, level, False)
+    _vm().persistentLogMessage(__LOG_DOMAIN__, message, None, None, bo, level, False)
 
 
-def get_bo(tr, bo_type, condition, trl_type=VM.TRL_CURRENT, strict=False, cache=None): # pyright: ignore[reportUndefinedVariable]
+def get_bo(tr, bo_type, condition, trl_type=TRL_CURRENT, strict=False, cache=None):
     # type: (ApiTransaction, ApiBOType, str, int, bool, LookupCache) -> ApiBObject
     """
     Finds a business object by type and condition, returning the first match.
-    If strict is True, raises an exception if more than one object matches.
+    If strict is True, raises :class:`MultipleRecordsFoundError` if the
+    database holds more than one match.
 
-    Objects newly created in the transaction are always checked first. If a
-    :class:`LookupCache` is given, database lookups are answered from it when
-    possible and their results are recorded in it (chunk mode only).
+    Lookup order:
+
+    1. The :class:`LookupCache`, if one is given (chunk mode): a known object
+       (found before, prefetched or created by the framework) is returned
+       directly.
+    2. ``find`` in the database.
+    3. Only if nothing was found: the objects newly created in the transaction
+       (``createFilterForNewObjects``), because ``find`` does not see objects
+       that are not committed yet. Without this step two records that need
+       the same new object within one commit window would create it twice.
+
+    ``createFilterForNewObjects`` gets slow in large transactions (thread
+    dumps: it walks a map of the transaction on every call), so it is only
+    asked when it can change the result. Like BOA's ``findFirst`` it comes
+    after ``find``: if an object exists both in the database and as a new
+    object, the one from the database is returned.
     """
-    result = None
-
-    bos = bo_type.createFilterForNewObjects(tr, condition)
-
-    if not bos.isEmpty():
-        return bos.get(0)
-
-    entry = cache.get(bo_type, condition, trl_type) if cache is not None else None
-    if entry is not None:
-        result, is_more = entry
-        if is_more:
-            if strict:
-                bot_name = bo_type.getName()
-                raise MultipleRecordsFoundError("Found multiple %s objects for condition '%s'." % (bot_name, condition))
-            # The cache does not keep a representative for ambiguous results.
-            result = bo_type.find(tr, condition, trl_type).getBObject()
-        return result
+    if cache is not None:
+        entry = cache.get(bo_type, condition, trl_type)
+        if entry is not None:
+            result, is_more = entry
+            if is_more:
+                if strict:
+                    raise MultipleRecordsFoundError("Found multiple %s objects for condition '%s'."
+                                                    % (bo_type.getName(), condition))
+                # The cache does not keep a representative for ambiguous results.
+                return bo_type.find(tr, condition, trl_type).getBObject()
+            if result is not None:
+                return result
+            # Cached "not found": the object may have been created since.
+            result = _find_new_bo(tr, bo_type, condition, cache)
+            if result is not None:
+                cache.put(bo_type, condition, trl_type, result)
+            return result
 
     find_result = bo_type.find(tr, condition, trl_type)
     is_more = find_result.isMore()
+    result = find_result.getBObject()
+    if result is None and not is_more:
+        result = _find_new_bo(tr, bo_type, condition, cache)
     if cache is not None:
-        cache.record_find(bo_type, condition, trl_type,
-                          None if is_more else find_result.getBObject(), is_more)
+        cache.record_find(bo_type, condition, trl_type, None if is_more else result, is_more)
     if strict and is_more:
-        bot_name = bo_type.getName()
-        raise MultipleRecordsFoundError("Found multiple %s objects for condition '%s'." % (bot_name, condition))
-    else:
-        result = find_result.getBObject()
-
+        raise MultipleRecordsFoundError("Found multiple %s objects for condition '%s'."
+                                        % (bo_type.getName(), condition))
     return result
+
+
+def _find_new_bo(tr, bo_type, condition, cache=None):
+    """First object newly created in the transaction that matches ``condition``, or None."""
+    if cache is not None:
+        cache.new_object_checks += 1
+    bos = bo_type.createFilterForNewObjects(tr, condition)
+    return None if bos.isEmpty() else bos.get(0)
+
+
+def _is_bo(value):
+    """True for a business object, False for None and the markers ``undefined``/``CLEAR_LINK``."""
+    return value is not None and value is not undefined and value is not CLEAR_LINK
 
 
 def _get_bo_strict(tr, bo_type, condition, cache=None, **kwargs):
@@ -153,7 +281,7 @@ def query_literal(value, function_provider=None):
 
     ``function_provider`` may be passed in to avoid fetching it repeatedly.
     """
-    provider = function_provider if function_provider is not None else VM.getFunctionProvider()
+    provider = function_provider if function_provider is not None else _vm().getFunctionProvider()
     return provider.getAsQueryLiteral(value)
 
 
@@ -201,9 +329,15 @@ class LookupCache(object):
     Per-chunk cache for single-object lookups done via :func:`get_bo`.
 
     Entries are keyed by ``(BO type name, condition string, TRL type)`` and hold
-    a tuple ``(bo_or_None, is_more)``. The cache only answers *database*
-    lookups; objects newly created in the transaction are still found by
-    :func:`get_bo` via ``createFilterForNewObjects`` before the cache is asked.
+    a tuple ``(bo_or_None, is_more)``. They come from ``find``, from
+    :meth:`prefetch_equal` and from :meth:`add_created`: objects the framework
+    creates (new targets, ``on_not_found_create``) are registered under the
+    condition they were looked up with, so the next record that needs the same
+    new object gets it from the cache.
+
+    A cached "not found" may be outdated by an object created elsewhere in the
+    same chunk; :func:`get_bo` therefore still checks the new objects of the
+    transaction for it.
 
     The cache must be cleared after every commit (see
     :meth:`AbstractFactory._process_in_chunks`).
@@ -217,6 +351,8 @@ class LookupCache(object):
         self._entries = {}
         self.hits = 0
         self.finds = 0
+        self.new_object_checks = 0
+        self.created = 0
         self.prefetch_queries = 0
         self.prefetched = 0
 
@@ -238,6 +374,17 @@ class LookupCache(object):
         """Stores the result of a database ``find`` done by :func:`get_bo`."""
         self.finds += 1
         self.put(bo_type, condition, trl_type, bo, is_more)
+
+    def add_created(self, bo_type, condition, trl_type, bo):
+        """Registers an object the framework just created for ``condition``."""
+        self.created += 1
+        self.put(bo_type, condition, trl_type, bo)
+
+    def discard(self, bo):
+        """Forgets every entry that resolves to ``bo`` (e.g. after ``bo.remove()``)."""
+        for key, (cached, _is_more) in list(self._entries.items()):
+            if cached is not None and cached == bo:
+                del self._entries[key]
 
     def contains(self, bo_type, condition, trl_type):
         return self._key(bo_type, condition, trl_type) in self._entries
@@ -285,7 +432,7 @@ class LookupCache(object):
             pending[text] = condition
 
         texts = sorted(pending.keys())
-        provider = VM.getFunctionProvider() if texts else None
+        provider = _vm().getFunctionProvider() if texts else None
         for start in range(0, len(texts), self.IN_BATCH_SIZE):
             part = texts[start:start + self.IN_BATCH_SIZE]
             requested = set(part)
@@ -324,8 +471,10 @@ class LookupCache(object):
                     self.prefetched += 1
 
     def get_summary(self):
-        return ("cache hits: %d, finds: %d, prefetch queries: %d, prefetched lookups: %d"
-                % (self.hits, self.finds, self.prefetch_queries, self.prefetched))
+        return ("cache hits: %d, finds: %d, new-object checks: %d, registered new objects: %d, "
+                "prefetch queries: %d, prefetched lookups: %d"
+                % (self.hits, self.finds, self.new_object_checks, self.created,
+                   self.prefetch_queries, self.prefetched))
 
 def link_nm(source, target, rel_name, **kwargs):
     # type: (ApiBObject, ApiBObject, str, **Any) -> ApiBObject
@@ -424,7 +573,7 @@ class AbstractField(object):
             target_bo.getBOField(self.target_field).setValue(value)
         else:
             log_("Value for field '%s' on source BO '%s' is undefined. Skipping mapping."
-                  % (self.source_field, context.source.getMoniker()), VM.LOG_FINER)
+                  % (self.source_field, context.source.getMoniker()), LOG_FINER)
 
     @abstractmethod
     def get_processed_value(self, context):
@@ -471,7 +620,7 @@ class AbstractProcessorMetaclass(ABCMeta):
 
         if not hasattr(meta, "include_inactive"):
             meta.include_inactive = False
-        meta.trl_type = VM.TRL_ALL if meta.include_inactive else VM.TRL_CURRENT
+        meta.trl_type = TRL_ALL if meta.include_inactive else TRL_CURRENT
 
         return super(AbstractProcessorMetaclass, mcs).__new__(mcs, name, bases, attrs)
 
@@ -519,7 +668,7 @@ class MappingProcessorMetaclass(AbstractProcessorMetaclass):
 
         target_bo_name = getattr(meta, "target_bo_name", None)
         if target_bo_name:
-            meta.target_type = VM.getBOType(target_bo_name)
+            meta.target_type = _vm().getBOType(target_bo_name)
 
         return super(MappingProcessorMetaclass, mcs).__new__(mcs, name, bases, attrs)
 
@@ -601,7 +750,7 @@ class AbstractProcessor(object):
         keys = set()
         for bo in self._touched_objects:
             keys.add(bo.getMoniker())
-        log_("Processor %s collected %d active keys." % (self.__class__.__name__, len(keys)), VM.LOG_DEBUG, self.source)
+        log_("Processor %s collected %d active keys." % (self.__class__.__name__, len(keys)), LOG_DEBUG, self.source)
         return keys
 
     @classmethod
@@ -747,21 +896,24 @@ class AbstractFactory(object):
 
         With ``chunk_size`` the records are processed chunk-wise (see
         :meth:`_process_in_chunks`); ``commit_batch_size`` is ignored then.
+
+        ``VM`` is resolved once for the whole run (see :class:`bound_vm`).
         """
-        log_("--- Starting %s ---" % type(self).__name__, VM.LOG_INFO)
-        iterator = self.repository.get_unprocessed_records(tr)
-        if chunk_size:
+        with bound_vm():
+            log_("--- Starting %s ---" % type(self).__name__, LOG_INFO)
+            iterator = self.repository.get_unprocessed_records(tr)
+            if chunk_size:
+                if commit_batch_size:
+                    log_("commit_batch_size=%s is ignored, committing after each chunk of %s records."
+                         % (commit_batch_size, chunk_size), LOG_INFO)
+                self._process_in_chunks(tr, iterator, chunk_size, self._handle_record)
+                return
+
             if commit_batch_size:
-                log_("commit_batch_size=%s is ignored, committing after each chunk of %s records."
-                     % (commit_batch_size, chunk_size), VM.LOG_INFO)
-            self._process_in_chunks(tr, iterator, chunk_size, self._handle_record)
-            return
+                iterator.commitedAfter(commit_batch_size)
 
-        if commit_batch_size:
-            iterator.commitedAfter(commit_batch_size)
-
-        for record in iterator:
-            self._handle_record(tr, record)
+            for record in iterator:
+                self._handle_record(tr, record)
 
     def _handle_record(self, tr, record):
         # type: (ApiTransaction, ApiBObject) -> None
@@ -795,7 +947,7 @@ class AbstractFactory(object):
         if result is None or not result.is_processed:
             reason = result.reason if result is not None else "process_row returned no result"
             self.skipped_count += 1
-            log_("Skipping record '%s': %s" % (record.getMoniker(), reason), VM.LOG_DEBUG, record)
+            log_("Skipping record '%s': %s" % (record.getMoniker(), reason), LOG_DEBUG, record)
             self.on_record_skipped(tr, record, result)
         else:
             self.processed_count += 1
@@ -809,8 +961,8 @@ class AbstractFactory(object):
             message = "%s: %s" % (type(exc).__name__, exc.message)
         else:
             message = "Failed to process '%s': %s: %s" % (record.getMoniker(), type(exc).__name__, exc)
-            log_(stack_trace, VM.LOG_EXCEPTION, record)
-        log_(message, VM.LOG_ERROR, record)
+            log_(stack_trace, LOG_EXCEPTION, record)
+        log_(message, LOG_ERROR, record)
         self.on_record_failed(tr, record, exc)
 
     def prefetch(self, tr, chunk):
@@ -842,21 +994,21 @@ class AbstractFactory(object):
                     self.prefetch(tr, chunk)
                 except Exception as e:
                     # Prefetching is an optimization only; fall back to find().
-                    log_("Prefetch failed for chunk, falling back to single lookups: %s" % e, VM.LOG_WARN)
-                    log_(traceback.format_exc(), VM.LOG_EXCEPTION)
+                    log_("Prefetch failed for chunk, falling back to single lookups: %s" % e, LOG_WARN)
+                    log_(traceback.format_exc(), LOG_EXCEPTION)
                 for record in chunk:
                     process_one(tr, record)
                 tr.doCommitResume()
                 self.lookup_cache.clear()
-                log_("Chunk of %d records committed." % len(chunk), VM.LOG_DEBUG)
+                log_("Chunk of %d records committed." % len(chunk), LOG_DEBUG)
             exhausted = True
         finally:
             if not exhausted and hasattr(iterator, "abort"):
                 try:
                     iterator.abort()
                 except:
-                    log_(traceback.format_exc(), VM.LOG_EXCEPTION)
-            log_("%s lookup statistics: %s" % (type(self).__name__, self.lookup_cache.get_summary()), VM.LOG_INFO)
+                    log_(traceback.format_exc(), LOG_EXCEPTION)
+            log_("%s lookup statistics: %s" % (type(self).__name__, self.lookup_cache.get_summary()), LOG_INFO)
             self.lookup_cache = None
 
     # --------------------------------------------------------------------------
@@ -1156,9 +1308,9 @@ class MappingProcessor(AbstractProcessor):
           newly created target.
         * any other error -> logged, the field is skipped, the row continues.
         """
-        log_("Applying declarative mappings using %s..." % self.__class__.__name__, VM.LOG_FINER, self.source)
+        log_("Applying declarative mappings using %s..." % self.__class__.__name__, LOG_FINER, self.source)
         if not hasattr(self, '__processing_order__'):
-            log_("`__processing_order__` not defined for %s. Field processing order is not guaranteed." % self.__class__.__name__, VM.LOG_FINER, self.source)
+            log_("`__processing_order__` not defined for %s. Field processing order is not guaranteed." % self.__class__.__name__, LOG_FINER, self.source)
 
         queue = self._queue
         for descriptor in self.meta.fields:
@@ -1168,12 +1320,12 @@ class MappingProcessor(AbstractProcessor):
             except ValidationError as e:
                 raise
             except Exception as e:
-                log_("Could not map field '%s' to target '%s': %s" % (descriptor.source_field, descriptor.target_field, e), VM.LOG_WARN, self.source)
+                log_("Could not map field '%s' to target '%s': %s" % (descriptor.source_field, descriptor.target_field, e), LOG_WARN, self.source)
                 stack_trace = traceback.format_exc()
-                log_(stack_trace, VM.LOG_EXCEPTION, self.source)
+                log_(stack_trace, LOG_EXCEPTION, self.source)
             except:
                 stack_trace = traceback.format_exc()
-                log_(stack_trace, VM.LOG_EXCEPTION, self.source)
+                log_(stack_trace, LOG_EXCEPTION, self.source)
             else:
                 queue.append((descriptor, context))
 
@@ -1185,12 +1337,12 @@ class MappingProcessor(AbstractProcessor):
                 raise
             except (Exception, S3ConversionException) as e:
                 value = context.get_value(descriptor)
-                log_("Could not save value '%s' form '%s' to target '%s': %s" % (value, descriptor.source_field, descriptor.target_field, e), VM.LOG_WARN, self.source)
+                log_("Could not save value '%s' form '%s' to target '%s': %s" % (value, descriptor.source_field, descriptor.target_field, e), LOG_WARN, self.source)
                 stack_trace = traceback.format_exc()
-                log_(stack_trace, VM.LOG_EXCEPTION, self.source)
+                log_(stack_trace, LOG_EXCEPTION, self.source)
             except:
                 stack_trace = traceback.format_exc()
-                log_(stack_trace, VM.LOG_EXCEPTION, self.source)
+                log_(stack_trace, LOG_EXCEPTION, self.source)
 
     @classmethod
     def get_field(cls, field_name):
@@ -1297,7 +1449,7 @@ class RelationField(AbstractField):
         if target_lookup_field and target_lookup_func:
             raise AssertionError("Either define 'target_lookup_field' or 'target_lookup_func', never both!")
         self.target_bo_name = target_bo_name
-        self.target_type = VM.getBOType(target_bo_name)
+        self.target_type = _vm().getBOType(target_bo_name)
         self.target_lookup_field = target_lookup_field
         self.on_not_found_create = on_not_found_create
         self.generate_key = True if self.target_type.getBusinessKeyAttrName() else False
@@ -1307,7 +1459,7 @@ class RelationField(AbstractField):
     def _create_related_bo(self, context, lookup_value):
         """Creates a new related BO based on the on_not_found_create config."""
         source_bo = context.get_source()
-        log_("Creating new related object for '%s' in BO '%s'" % (lookup_value, self.target_bo_name), VM.LOG_DEBUG, source_bo)
+        log_("Creating new related object for '%s' in BO '%s'" % (lookup_value, self.target_bo_name), LOG_DEBUG, source_bo)
         if callable(self.on_not_found_create):
             return self.on_not_found_create(context, lookup_value)
 
@@ -1429,19 +1581,23 @@ class RelationField(AbstractField):
     def get_or_create_related_bo(self, context, condition, lookup_value):
         tr = context.transaction
         trl_type = type(context.processor).meta.trl_type
+        cache = getattr(context, "lookup_cache", None)
 
-        related_bo = _get_bo_strict(tr, self.target_type, condition,
-                                    getattr(context, "lookup_cache", None), trl_type=trl_type)
+        related_bo = _get_bo_strict(tr, self.target_type, condition, cache, trl_type=trl_type)
 
         if not related_bo and lookup_value and  self.on_not_found_create:
             related_bo = self._create_related_bo(context, lookup_value)
+            if cache is not None and _is_bo(related_bo):
+                # The next record of the chunk that needs the same new object
+                # gets it from the cache (no find, no createFilterForNewObjects).
+                cache.add_created(self.target_type, condition, trl_type, related_bo)
 
         if related_bo:
             return related_bo
 
         if lookup_value:
             log_("Could not find or create a related object for '%s' in BO '%s'"
-                 % (lookup_value, self.target_bo_name), VM.LOG_DEBUG, context.source)
+                 % (lookup_value, self.target_bo_name), LOG_DEBUG, context.source)
 
         return CLEAR_LINK
 
@@ -1479,7 +1635,7 @@ class RelationField(AbstractField):
 
         if related_bo is undefined:
             log_("Processor function returned undefined for '%s'. Skipping mapping."
-                 % self.source_field, VM.LOG_FINER, context.get_source())
+                 % self.source_field, LOG_FINER, context.get_source())
             return
 
         target_bo = context.get_target()
@@ -1666,7 +1822,7 @@ class _RulesMixin(object):
         processor_class = matching_classes[0] if matching_classes else self.default_processor_class
 
         if processor_class and log:
-            log_("Selected processor '%s' for record." % processor_class.__name__, VM.LOG_FINE, staging_record)
+            log_("Selected processor '%s' for record." % processor_class.__name__, LOG_FINE, staging_record)
 
         return processor_class
 
@@ -1713,8 +1869,8 @@ class RelationProcessorFactoryBase(_RulesMixin, AbstractFactory):
         # type: (AbstractRepository, AbstractProcessor, List[Tuple]) -> None
         super(RelationProcessorFactoryBase, self).__init__(source_repository, default_processor_class, rules)
         cls = type(self)
-        self.source_bo_type = VM.getBOType(cls.source_bo_name)
-        self.target_bo_type = VM.getBOType(cls.target_bo_name)
+        self.source_bo_type = _vm().getBOType(cls.source_bo_name)
+        self.target_bo_type = _vm().getBOType(cls.target_bo_name)
 
         self.rules = rules if rules else []
         for func, cls in self.rules:
@@ -1858,6 +2014,10 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
     #: Only enable if those functions are free of side effects.
     prefetch_processed_match_keys = False
 
+    #: ``(target_type, condition, trl_type)`` of the last :meth:`get_target_bo`
+    #: call; lets :meth:`resolve_target` register a new target in the cache.
+    _last_target_lookup = None
+
     def __init__(self, repository, default_processor_class=None, target_bo_name=None, source_key=None, target_key=None, rules=None):
         # type: (AbstractRepository, AbstractProcessor, str, str, str, List[Tuple]) -> None
         super(MappingProcessorFactory, self).__init__(repository, default_processor_class=default_processor_class, rules=rules)
@@ -1896,7 +2056,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
             self.target_type = getattr(self.default_processor_class.meta, "target_type", None)
 
         if not self.target_type and target_bo_name:
-            self.target_type = VM.getBOType(target_bo_name)
+            self.target_type = _vm().getBOType(target_bo_name)
 
         self.source_key = source_key
         self.target_key = target_key
@@ -1938,6 +2098,8 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         assert key_value, "Data source contains invalid key value '%s' in '%s'." % (key_value, source_key)
         condition = self._match_condition(target_key, key_value)
         trl_type = processor_class.meta.trl_type
+        # Remembered for resolve_target(), which registers a new target under it.
+        self._last_target_lookup = (target_type, condition, trl_type)
         target_bo = _get_bo_strict(tr, target_type, condition, self.lookup_cache, trl_type=trl_type)
 
         return target_bo
@@ -1975,7 +2137,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
                 key_value = self._get_match_key_value(tr, source_record, match_key_field, source_key, target_key)
             except Exception as e:
                 # The record will fail (or succeed) again in process_row(); not our business here.
-                log_("Prefetch skipped record: %s" % e, VM.LOG_FINER, record)
+                log_("Prefetch skipped record: %s" % e, LOG_FINER, record)
                 continue
             if not key_value:
                 continue
@@ -2028,13 +2190,23 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         Pipeline step: find-or-create. Returns ``(target_bo, created)``; looks
         the target up via :meth:`get_target_bo` (cached/prefetched in chunk
         mode) and creates a new one if nothing is found.
+
+        In chunk mode a new target is registered in the lookup cache under the
+        condition it was looked up with, so a later record of the chunk with
+        the same match key finds it there.
         """
+        self._last_target_lookup = None
         target_bo = self.get_target_bo(tr, source_record, processor_class)
         if target_bo:
             return target_bo, False
         generate_key = self.generate_key if self.generate_key is not None else processor_class.generate_key()
         target_type = getattr(processor_class.meta, "target_type", None) or self.target_type
-        return target_type.createBO(tr, generate_key), True
+        target_bo = target_type.createBO(tr, generate_key)
+        lookup = self._last_target_lookup
+        if lookup is not None and self.lookup_cache is not None:
+            lookup_type, condition, trl_type = lookup
+            self.lookup_cache.add_created(lookup_type, condition, trl_type, target_bo)
+        return target_bo, True
 
     def process_row(self, tr, record):
         # type: (ApiTransaction, ApiBObject) -> RowResult
@@ -2056,12 +2228,12 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
 
         processor_class = self.select_processor(tr, source_record)
         if not processor_class:
-            log_("No processor class matched for record '%s'." % source_record.getMoniker(), VM.LOG_WARN, source_record)
+            log_("No processor class matched for record '%s'." % source_record.getMoniker(), LOG_WARN, source_record)
             return RowResult.skipped("no processor class matched")
 
         target_bo, created = self.resolve_target(tr, source_record, processor_class)
         if created:
-            log_("Created new target object '%s' for record." % target_bo.getMoniker(), VM.LOG_DEBUG, record)
+            log_("Created new target object '%s' for record." % target_bo.getMoniker(), LOG_DEBUG, record)
             self.on_target_created(tr, target_bo, source_record)
         elif self._skip_update(target_bo):
             return RowResult.skipped("update of '%s' not allowed (ifUpdate)" % target_bo.getMoniker())
@@ -2103,6 +2275,8 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         except ValidationError:
             if created:
                 target_bo.remove()
+                if self.lookup_cache is not None:
+                    self.lookup_cache.discard(target_bo)
             else:
                 self.active_target_keys.update(processor.get_active_keys())
             raise
@@ -2142,7 +2316,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         finally:
             self.lookup_cache = previous_cache
         if not result.is_processed:
-            log_("Chained record skipped: %s" % result.reason, VM.LOG_DEBUG, context.get_source())
+            log_("Chained record skipped: %s" % result.reason, LOG_DEBUG, context.get_source())
             return undefined
 
         # Propagate touched objects up to the parent context so the related BO (and
@@ -2170,8 +2344,8 @@ class StagingRepository(AbstractRepository):
         """
         Yields each BO from the staging BOType that matches the condition.
         """
-        log_("Fetching staging data from '%s' with condition: '%s'" %(self.staging_bo_name, self.condition), level = VM.LOG_INFO)
-        bo_type = VM.getBOType(self.staging_bo_name)
+        log_("Fetching staging data from '%s' with condition: '%s'" %(self.staging_bo_name, self.condition), level = LOG_INFO)
+        bo_type = _vm().getBOType(self.staging_bo_name)
         return bo_type.createIterator(tr, self.condition)
 
 # ==============================================================================
@@ -2184,7 +2358,7 @@ class ReconciliationBaseline(AbstractReconciliationBaseline):
         self.active_condition = active_condition
 
     def get_all_active_records(self, tr):
-        return VM.getBOType(self.target_bo_name).createIterator(tr, self.active_condition)
+        return _vm().getBOType(self.target_bo_name).createIterator(tr, self.active_condition)
 
 class Reconciler(AbstractReconciler):
     """
@@ -2195,22 +2369,23 @@ class Reconciler(AbstractReconciler):
         super(Reconciler, self).__init__(reconciliation_baseline)
 
     def run(self, tr, active_keys):
-        log_("--- Starting Reconciliation Process ---", VM.LOG_INFO)
-        all_active_targets = self.reconciliation_baseline.get_all_active_records(tr)
+        with bound_vm():
+            log_("--- Starting Reconciliation Process ---", LOG_INFO)
+            all_active_targets = self.reconciliation_baseline.get_all_active_records(tr)
 
-        baseline_keys = [bo.getMoniker() for bo in all_active_targets]
-        log_("Found %d active target records to check for reconciliation." % len(baseline_keys), VM.LOG_DEBUG)
+            baseline_keys = [bo.getMoniker() for bo in all_active_targets]
+            log_("Found %d active target records to check for reconciliation." % len(baseline_keys), LOG_DEBUG)
 
-        for baseline_key in baseline_keys:
-            if baseline_key not in active_keys:
-                try:
-                    self.deactivate_record(tr, VM.findBObjectMoniker(baseline_key, tr))
-                    self.deactivated_count += 1
-                    log_("Deactivated obsolete record: %s" % baseline_key, VM.LOG_INFO)
-                except Exception as e:
-                    log_("Failed to deactivate record %s: %s" % (baseline_key, e), VM.LOG_ERROR)
-                    raise
-        log_("--- Reconciliation Finished ---", VM.LOG_INFO)
+            for baseline_key in baseline_keys:
+                if baseline_key not in active_keys:
+                    try:
+                        self.deactivate_record(tr, _vm().findBObjectMoniker(baseline_key, tr))
+                        self.deactivated_count += 1
+                        log_("Deactivated obsolete record: %s" % baseline_key, LOG_INFO)
+                    except Exception as e:
+                        log_("Failed to deactivate record %s: %s" % (baseline_key, e), LOG_ERROR)
+                        raise
+            log_("--- Reconciliation Finished ---", LOG_INFO)
 
     def deactivate_record(self, tr, bo):
         """Deactivates the given record by setting its status to 'INACTIVE'."""
@@ -2228,7 +2403,9 @@ class ImportOrchestrator(object):
             assert isinstance(f, AbstractFactory)
         for r in self.reconcilers:
             assert isinstance(r, AbstractReconciler)
-        self.transaction = tr if tr else transaction  # type: ignore
+        # The real transaction, not the ``transaction`` proxy of USM libraries
+        # (which walks the Python stack on every access).
+        self.transaction = tr if tr is not None else _resolve_transaction()
 
     def run(self, commit_batch_size=None, chunk_size=None):
         """
@@ -2238,29 +2415,30 @@ class ImportOrchestrator(object):
         With ``chunk_size`` the factories process their records chunk-wise
         (prefetch, per-record logic, one commit per chunk).
         """
-        log_("--- Starting Import Orchestrator ---", VM.LOG_INFO)
-        active_target_keys = set()
-        tr = self.transaction
+        with bound_vm():
+            log_("--- Starting Import Orchestrator ---", LOG_INFO)
+            active_target_keys = set()
+            tr = self.transaction
 
-        try:
-            for factory in self.factories:
-                if chunk_size:
-                    factory.process_all(tr, commit_batch_size, chunk_size=chunk_size)
-                else:
-                    factory.process_all(tr, commit_batch_size)
-                active_target_keys.update(factory.active_target_keys)
-            tr.doCommitResume()
-        except:
-            log_("A critical error occurred during the main import phase.", VM.LOG_ERROR)
-            log_(traceback.format_exc(), VM.LOG_EXCEPTION)
-            raise
+            try:
+                for factory in self.factories:
+                    if chunk_size:
+                        factory.process_all(tr, commit_batch_size, chunk_size=chunk_size)
+                    else:
+                        factory.process_all(tr, commit_batch_size)
+                    active_target_keys.update(factory.active_target_keys)
+                tr.doCommitResume()
+            except:
+                log_("A critical error occurred during the main import phase.", LOG_ERROR)
+                log_(traceback.format_exc(), LOG_EXCEPTION)
+                raise
 
-        try:
-            for reconciler in self.reconcilers:
-                reconciler.run(tr, active_target_keys)
-            tr.doCommitResume()
-        except:
-            log_("A critical error occurred during the reconciliation phase.", VM.LOG_ERROR)
-            log_(traceback.format_exc(), VM.LOG_EXCEPTION)
-            raise
-        log_("--- Import Orchestrator Finished ---", VM.LOG_INFO)
+            try:
+                for reconciler in self.reconcilers:
+                    reconciler.run(tr, active_target_keys)
+                tr.doCommitResume()
+            except:
+                log_("A critical error occurred during the reconciliation phase.", LOG_ERROR)
+                log_(traceback.format_exc(), LOG_EXCEPTION)
+                raise
+            log_("--- Import Orchestrator Finished ---", LOG_INFO)
