@@ -5,7 +5,6 @@ Open bugs, known errors and planned changes of the framework. User-facing behavi
 ## Planned changes
 
 * **Target information only in processors.** Deprecate `target_bo_name`, `source_key` and `target_key` on `MappingProcessorFactory`; the target type belongs in the processor's `Meta`, the key in a `match_key` field. Rework `RelationProcessorFactoryBase` the same way: its BO names and key attributes are factory class attributes today, so rules cannot select processors for different source or target types.
-* **Remove the deprecated prefetch switches** `prefetch_processed_match_keys` and `prefetch_processed_lookups` on the factory (replaced by `prefetch=True` on the fields; they log a deprecation warning).
 * **Prefetch collections** (`ApiBOIterator.withResolved`) for `RelationField`s on CollectionLinks: `link_nm` loads the collection of every target with one query per record (measured in the PASS import).
 * **Key blocks for new objects; `updateOnDatabase` for reconciler and status marking** (step 5 of `docs/chunk_processing_plan.md`).
 * **Prefetch for `RelationProcessorFactoryBase`**: source and target lookups are only cached within a chunk, not prefetched.

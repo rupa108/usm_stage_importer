@@ -166,9 +166,6 @@ class RelationLookupTestCase(unittest.TestCase):
         """Staging rows from ``(CODE, KIND or TEXT)`` tuples."""
         return [self._create("RlStaging", CODE=code, KIND=value, TEXT=value) for code, value in specs]
 
-    def _warnings(self, text):
-        return [m for _d, m, _l in VM.log_messages if text in m]
-
     def _live(self, type_name):
         return [bo for bo in VM.get_store(type_name) if not bo._removed]
 
@@ -182,13 +179,11 @@ class RelationLookupTestCase(unittest.TestCase):
         return self._by_code()[code].getBOField("details").getCollection().items()
 
     # --- run ------------------------------------------------------------------
-    def _run(self, processor, rows, factory_attrs=None, **kwargs):
-        """Runs a factory (with ``factory_attrs`` set on it) and returns it.
+    def _run(self, processor, rows, **kwargs):
+        """Runs a factory and returns it.
         Records ``self.finds`` and ``self.prefetches`` (``in()`` queries) per
         BO type name and the ``in()`` iterators in ``self.in_queries``."""
         factory = MappingProcessorFactory(MemoryRepository(rows), default_processor_class=processor)
-        for name, value in (factory_attrs or {}).items():
-            setattr(factory, name, value)
         finds, iterators = [], []
         orig_find = fake_bo.FakeBOType.find
         orig_iter = fake_bo.FakeBOType.createIterator
@@ -327,26 +322,10 @@ class TestRelationPrefetch(RelationLookupTestCase):
         self.assertEqual(ahead, [(t1, u"x"), (t2, u"y")])
         self.assertEqual(self._details_of("T1"), [d1])
         self.assertEqual(self._details_of("T2"), [d2])
-        self.assertEqual(self._warnings("deprecated"), [])
 
-    def test_deprecated_factory_switch_still_prefetches_and_warns_once(self):
-        self._target("T1")
-        self._target("T2")
-        d1 = self._create("RlDetail", hash=u"x|T1")
-        self._create("RlDetail", hash=u"y|T2")
-        self._run(DetailProcessor, self._rows(("T1", u"x"), ("T2", u"y")),
-                  factory_attrs={"prefetch_processed_lookups": True}, chunk_size=1)
-        self.assertEqual(self.finds["RlDetail"], 0)
-        self.assertEqual(self.prefetches["RlDetail"], 2)
-        self.assertEqual(self._details_of("T1"), [d1])
-        warnings = self._warnings("deprecated")
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("prefetch_processed_lookups", warnings[0])
-
-    def test_field_opt_out_wins_over_the_factory_switch(self):
+    def test_field_opt_out_is_looked_up_with_find(self):
         k1 = self._kind(u"K1")
-        self._run(UnprefetchedKindProcessor, self._rows(("N1", u"K1"), ("N2", u"K1")),
-                  factory_attrs={"prefetch_processed_lookups": True}, chunk_size=10)
+        self._run(UnprefetchedKindProcessor, self._rows(("N1", u"K1"), ("N2", u"K1")), chunk_size=10)
         self.assertEqual(self.prefetches["RlKind"], 0)
         self.assertEqual(self.finds["RlKind"], 1)
         self.assertIs(self._kind_of("N2"), k1)
@@ -383,13 +362,12 @@ class TestRelationPrefetch(RelationLookupTestCase):
         plain_off = RelationField("KIND", "RlKind", target_lookup_field="name", prefetch=False)
         self.assertTrue(plain.can_prefetch())
         self.assertFalse(computed.can_prefetch())
-        self.assertTrue(computed.can_prefetch(factory_opt_in=True))
         self.assertTrue(computed_on.can_prefetch())
-        self.assertFalse(computed_off.can_prefetch(factory_opt_in=True))
-        self.assertFalse(plain_off.can_prefetch(factory_opt_in=True))
-        self.assertFalse(by_condition.can_prefetch(True))
-        self.assertFalse(by_function.can_prefetch(True))
-        self.assertFalse(static.can_prefetch(True))
+        self.assertFalse(computed_off.can_prefetch())
+        self.assertFalse(plain_off.can_prefetch())
+        self.assertFalse(by_condition.can_prefetch())
+        self.assertFalse(by_function.can_prefetch())
+        self.assertFalse(static.can_prefetch())
         # prefetch=False is allowed everywhere: it only confirms the default.
         RelationField("KIND", "RlKind", target_lookup_func=lambda c, v: "name == 'x'", prefetch=False)
 

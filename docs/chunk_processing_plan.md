@@ -215,8 +215,7 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
        `feature/chunk-processing`: `LookupCache`, `chunk_size` in
        `process_all`/`ImportOrchestrator.run`; SQL-Trace-Messung steht noch aus.)*
 2. [x] Den Match-Key vorladen (größter Gewinn). *(`MappingProcessorFactory.prefetch`;
-       Match-Keys mit `processor_func` nur mit `PlainField(..., prefetch=True)`;
-       das frühere `prefetch_processed_match_keys` an der Factory ist veraltet.)*
+       Match-Keys mit `processor_func` nur mit `PlainField(..., prefetch=True)`.)*
        *Literale über `query_literal`/`string_literal` (USM `getAsQueryLiteral`) statt eigener `oql_str`; Match-/Relationsbedingungen via `equals_condition`.*
 3. [x] Tests für Chunk-Modus und `LookupCache`, Pipeline und Fehlerverhalten
        (`tests/unit/test_chunk_processing.py`, `tests/unit/test_factory_pipeline.py`);
@@ -332,11 +331,9 @@ neue Objekte lief nicht.
   sie, bleibt es für diesen Lookup beim `find`.
 - Der Schalter sitzt am Feld (`prefetch=None/True/False` an `PlainField` als
   Match-Key und an `RelationField`), weil die Funktion entscheidet, ob sie
-  zweimal laufen darf, und bei Rules jeder Prozessor für seine Felder. Die
-  Factory-Attribute `prefetch_processed_match_keys`/`prefetch_processed_lookups`
-  wirken weiter für Felder mit `prefetch=None`, sind aber veraltet und
-  schreiben einmal pro Factory eine Warnung. Anlass: ein Messlauf, in dem das
-  Factory-Attribut fehlte und jedes Detail einzeln per `find` kam.
+  zweimal laufen darf, und bei Rules jeder Prozessor für seine Felder. Anlass:
+  ein Messlauf, in dem der frühere Schalter an der Factory fehlte und jedes
+  Detail einzeln per `find` kam.
 - Bedingungen für `target_lookup_field` jetzt über `equals_condition` (vorher
   selbst gebautes `"%s == '%s'"`; `'` im Wert war nicht sicher).
 - Der Cache hängt an der genauen Bedingung: weicht der Wert beim Mapping vom
