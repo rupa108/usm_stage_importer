@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Tests for RelationField lookups by ``target_lookup_field``: the computed
 lookup value (``lookup_value_func``) and the prefetch of relation lookups per
-chunk (``MappingProcessorFactory.prefetch``, stage 2)."""
+chunk (``MappingProcessorFactory.prefetch``, stage 2), switched per field with
+``prefetch``."""
 import collections
 import unittest
 from mock import patch
@@ -87,11 +88,20 @@ class NormalizedKindProcessor(MappingProcessor):
         target_bo_name = "RlTarget"
 
 
+class UnprefetchedKindProcessor(MappingProcessor):
+    __processing_order__ = ("code", "kind")
+    code = PlainField(source_field="CODE", match_key=True)
+    kind = RelationField("KIND", target_bo_name="RlKind", target_lookup_field="name", prefetch=False)
+
+    class Meta:
+        target_bo_name = "RlTarget"
+
+
 class DecoyKindProcessor(MappingProcessor):
     __processing_order__ = ("code", "kind")
     code = PlainField(source_field="CODE", match_key=True)
     kind = RelationField("KIND", target_bo_name="RlKind", target_lookup_field="name",
-                         lookup_value_func=decoy_ahead_of_mapping)
+                         lookup_value_func=decoy_ahead_of_mapping, prefetch=True)
 
     class Meta:
         target_bo_name = "RlTarget"
@@ -102,6 +112,17 @@ class DetailProcessor(MappingProcessor):
     code = PlainField(source_field="CODE", match_key=True)
     details = RelationField("TEXT", target_bo_name="RlDetail", target_lookup_field="hash",
                             lookup_value_func=detail_hash, on_not_found_create=create_detail)
+
+    class Meta:
+        target_bo_name = "RlTarget"
+
+
+class PrefetchedDetailProcessor(MappingProcessor):
+    __processing_order__ = ("code", "details")
+    code = PlainField(source_field="CODE", match_key=True)
+    details = RelationField("TEXT", target_bo_name="RlDetail", target_lookup_field="hash",
+                            lookup_value_func=detail_hash, on_not_found_create=create_detail,
+                            prefetch=True)
 
     class Meta:
         target_bo_name = "RlTarget"
@@ -145,6 +166,9 @@ class RelationLookupTestCase(unittest.TestCase):
         """Staging rows from ``(CODE, KIND or TEXT)`` tuples."""
         return [self._create("RlStaging", CODE=code, KIND=value, TEXT=value) for code, value in specs]
 
+    def _warnings(self, text):
+        return [m for _d, m, _l in VM.log_messages if text in m]
+
     def _live(self, type_name):
         return [bo for bo in VM.get_store(type_name) if not bo._removed]
 
@@ -158,12 +182,13 @@ class RelationLookupTestCase(unittest.TestCase):
         return self._by_code()[code].getBOField("details").getCollection().items()
 
     # --- run ------------------------------------------------------------------
-    def _run(self, processor, rows, prefetch_processed_lookups=False, **kwargs):
-        """Runs a factory and returns it. Records ``self.finds`` and
-        ``self.prefetches`` (``in()`` queries) per BO type name and the
-        ``in()`` iterators in ``self.in_queries``."""
+    def _run(self, processor, rows, factory_attrs=None, **kwargs):
+        """Runs a factory (with ``factory_attrs`` set on it) and returns it.
+        Records ``self.finds`` and ``self.prefetches`` (``in()`` queries) per
+        BO type name and the ``in()`` iterators in ``self.in_queries``."""
         factory = MappingProcessorFactory(MemoryRepository(rows), default_processor_class=processor)
-        factory.prefetch_processed_lookups = prefetch_processed_lookups
+        for name, value in (factory_attrs or {}).items():
+            setattr(factory, name, value)
         finds, iterators = [], []
         orig_find = fake_bo.FakeBOType.find
         orig_iter = fake_bo.FakeBOType.createIterator
@@ -291,25 +316,46 @@ class TestRelationPrefetch(RelationLookupTestCase):
         self.assertEqual([ahead for ahead, _target, _value in HASH_CALLS], [False, False])
         self.assertEqual(self._details_of("T1"), [d1])
 
-    def test_lookup_value_func_is_prefetched_with_opt_in_and_sees_the_target(self):
+    def test_lookup_value_func_is_prefetched_with_field_opt_in_and_sees_the_target(self):
         t1, t2 = self._target("T1"), self._target("T2")
         d1 = self._create("RlDetail", hash=u"x|T1")
         d2 = self._create("RlDetail", hash=u"y|T2")
-        self._run(DetailProcessor, self._rows(("T1", u"x"), ("T2", u"y")),
-                  prefetch_processed_lookups=True, chunk_size=10)
+        self._run(PrefetchedDetailProcessor, self._rows(("T1", u"x"), ("T2", u"y")), chunk_size=10)
         self.assertEqual(self.finds["RlDetail"], 0)
         self.assertEqual(self.prefetches["RlDetail"], 1)
         ahead = [(target, value) for is_ahead, target, value in HASH_CALLS if is_ahead]
         self.assertEqual(ahead, [(t1, u"x"), (t2, u"y")])
         self.assertEqual(self._details_of("T1"), [d1])
         self.assertEqual(self._details_of("T2"), [d2])
+        self.assertEqual(self._warnings("deprecated"), [])
+
+    def test_deprecated_factory_switch_still_prefetches_and_warns_once(self):
+        self._target("T1")
+        self._target("T2")
+        d1 = self._create("RlDetail", hash=u"x|T1")
+        self._create("RlDetail", hash=u"y|T2")
+        self._run(DetailProcessor, self._rows(("T1", u"x"), ("T2", u"y")),
+                  factory_attrs={"prefetch_processed_lookups": True}, chunk_size=1)
+        self.assertEqual(self.finds["RlDetail"], 0)
+        self.assertEqual(self.prefetches["RlDetail"], 2)
+        self.assertEqual(self._details_of("T1"), [d1])
+        warnings = self._warnings("deprecated")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("prefetch_processed_lookups", warnings[0])
+
+    def test_field_opt_out_wins_over_the_factory_switch(self):
+        k1 = self._kind(u"K1")
+        self._run(UnprefetchedKindProcessor, self._rows(("N1", u"K1"), ("N2", u"K1")),
+                  factory_attrs={"prefetch_processed_lookups": True}, chunk_size=10)
+        self.assertEqual(self.prefetches["RlKind"], 0)
+        self.assertEqual(self.finds["RlKind"], 1)
+        self.assertIs(self._kind_of("N2"), k1)
 
     def test_failing_lookup_value_func_leaves_only_that_lookup_to_find(self):
         # N1 is new: detail_hash has no target during the prefetch and raises.
         self._target("T2")
         d2 = self._create("RlDetail", hash=u"y|T2")
-        factory = self._run(DetailProcessor, self._rows(("N1", u"z"), ("T2", u"y")),
-                            prefetch_processed_lookups=True, chunk_size=10)
+        factory = self._run(PrefetchedDetailProcessor, self._rows(("N1", u"z"), ("T2", u"y")), chunk_size=10)
         self.assertEqual((factory.processed_count, factory.failed_count), (2, 0))
         self.assertEqual(self.finds["RlDetail"], 1)
         self.assertEqual(self._details_of("T2"), [d2])
@@ -320,8 +366,7 @@ class TestRelationPrefetch(RelationLookupTestCase):
         self._kind(u"decoy")
         k1 = self._kind(u"K1")
         self._target("T1")
-        self._run(DecoyKindProcessor, self._rows(("T1", u"K1")),
-                  prefetch_processed_lookups=True, chunk_size=10)
+        self._run(DecoyKindProcessor, self._rows(("T1", u"K1")), chunk_size=10)
         self.assertIs(self._kind_of("T1"), k1)
         self.assertEqual(self.finds["RlKind"], 1)
 
@@ -331,12 +376,35 @@ class TestRelationPrefetch(RelationLookupTestCase):
         by_condition = RelationField("KIND", "RlKind", target_lookup_func=lambda c, v: "name == 'x'")
         by_function = RelationField("KIND", "RlKind", target_lookup_field="name", processor_func=lambda c, v: None)
         static = StaticRelationField("RlKind", "name", u"K1")
+        computed_on = RelationField("KIND", "RlKind", target_lookup_field="name",
+                                    lookup_value_func=normalized_kind, prefetch=True)
+        computed_off = RelationField("KIND", "RlKind", target_lookup_field="name",
+                                     lookup_value_func=normalized_kind, prefetch=False)
+        plain_off = RelationField("KIND", "RlKind", target_lookup_field="name", prefetch=False)
         self.assertTrue(plain.can_prefetch())
         self.assertFalse(computed.can_prefetch())
-        self.assertTrue(computed.can_prefetch(with_lookup_value_func=True))
+        self.assertTrue(computed.can_prefetch(factory_opt_in=True))
+        self.assertTrue(computed_on.can_prefetch())
+        self.assertFalse(computed_off.can_prefetch(factory_opt_in=True))
+        self.assertFalse(plain_off.can_prefetch(factory_opt_in=True))
         self.assertFalse(by_condition.can_prefetch(True))
         self.assertFalse(by_function.can_prefetch(True))
         self.assertFalse(static.can_prefetch(True))
+        # prefetch=False is allowed everywhere: it only confirms the default.
+        RelationField("KIND", "RlKind", target_lookup_func=lambda c, v: "name == 'x'", prefetch=False)
+
+    def test_prefetch_true_is_rejected_where_nothing_can_be_prefetched(self):
+        with self.assertRaises(AssertionError):
+            RelationField("KIND", "RlKind", target_lookup_func=lambda c, v: "name == 'x'", prefetch=True)
+        with self.assertRaises(AssertionError):
+            RelationField("KIND", "RlKind", target_lookup_field="name", processor_func=lambda c, v: None,
+                          prefetch=True)
+        with self.assertRaises(AssertionError):
+            RelationField("KIND", "RlKind", processor_func=lambda c, v: None, prefetch=True)
+        with self.assertRaises(AssertionError):
+            PlainField(source_field="NAME", prefetch=True)
+        with self.assertRaises(AssertionError):
+            PlainField(source_field="NAME", prefetch=False)
 
 
 if __name__ == "__main__":

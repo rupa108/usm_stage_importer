@@ -410,15 +410,41 @@ class TestChunkMode(unittest.TestCase):
         self.assertEqual(finds, 2)
         self.assertIs(self._targets()["T1"], self.existing["T1"])
 
-    def test_match_key_with_processor_func_is_prefetched_when_enabled(self):
+    def test_match_key_with_processor_func_is_prefetched_when_the_field_opts_in(self):
+        class FuncKeyProcessor(ChunkProcessor):
+            code = PlainField(source_field="CODE", match_key=True, processor_func=lambda ctx, v: v.upper(),
+                              prefetch=True)
+
+        factory = self._factory(self._rows("t1", "n3"), FuncKeyProcessor)
+        finds, prefetches = self._run(factory, chunk_size=10)
+        self.assertEqual(prefetches, 1)
+        self.assertEqual(finds, 0)
+        self.assertIs(self._targets()["T1"], self.existing["T1"])
+        self.assertFalse([m for _d, m, _l in self.vm.log_messages if "deprecated" in m])
+
+    def test_match_key_with_processor_func_and_deprecated_factory_switch(self):
         class FuncKeyProcessor(ChunkProcessor):
             code = PlainField(source_field="CODE", match_key=True, processor_func=lambda ctx, v: v.upper())
 
         factory = self._factory(self._rows("t1", "n3"), FuncKeyProcessor)
         factory.prefetch_processed_match_keys = True
-        finds, prefetches = self._run(factory, chunk_size=10)
-        self.assertEqual(prefetches, 1)
+        finds, prefetches = self._run(factory, chunk_size=1)
+        self.assertEqual(prefetches, 2)
         self.assertEqual(finds, 0)
+        warnings = [m for _d, m, _l in self.vm.log_messages if "deprecated" in m]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("prefetch_processed_match_keys", warnings[0])
+
+    def test_match_key_opt_out_is_looked_up_with_find(self):
+        class NoPrefetchKeyProcessor(ChunkProcessor):
+            code = PlainField(source_field="CODE", match_key=True, prefetch=False)
+
+        factory = self._factory(self._rows("T1", "N3"), NoPrefetchKeyProcessor)
+        factory.prefetch_processed_match_keys = True
+        finds, prefetches = self._run(factory, chunk_size=10)
+        self.assertEqual(prefetches, 0)
+        self.assertEqual(finds, 2)
+        self.assertIs(self._targets()["T1"], self.existing["T1"])
 
     def test_failed_prefetch_falls_back_to_find(self):
         factory = self._factory(self._rows("T1", "N3"))

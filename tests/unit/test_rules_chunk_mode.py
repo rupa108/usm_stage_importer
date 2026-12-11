@@ -52,7 +52,7 @@ class ClientProcessor(MappingProcessor):
     __processing_order__ = ("code", "model")
     code = PlainField(source_field="CODE", match_key=True)
     model = RelationField("REF", target_bo_name="RuModel", target_lookup_field="name",
-                          lookup_value_func=upper)
+                          lookup_value_func=upper, prefetch=True)
 
     class Meta:
         target_bo_name = "RuClient"
@@ -117,7 +117,6 @@ class TestRulesInChunkMode(unittest.TestCase):
 
     def _run(self, **kwargs):
         factory = MappingProcessorFactory(MemoryRepository(self._rows()), rules=RULES)
-        factory.prefetch_processed_lookups = True
         finds, iterators = [], []
         orig_find = fake_bo.FakeBOType.find
         orig_iter = fake_bo.FakeBOType.createIterator
