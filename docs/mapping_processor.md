@@ -237,8 +237,6 @@ details = RelationField(
     prefetch=True,                       # detail_hash has no side effects
 )
 ```
-
-The factory attributes `prefetch_processed_match_keys` and `prefetch_processed_lookups` are deprecated. They still switch the prefetch on for all fields that leave `prefetch` at `None` and log a warning once per factory. Set `prefetch=True` on the fields instead: whether a function may run twice depends on the function, not on the factory, and with rules each processor decides for its own fields.
 ```python
 create_dict = {
     "typeName": FromSource("dbType"),

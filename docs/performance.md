@@ -74,8 +74,6 @@ Prefetching computes lookup values before the records are mapped. These function
 
 Ahead of the mapping they get a `LookupContext` (see [mapping_processor.md](mapping_processor.md), section 5). If such a function raises during the prefetch, the lookup is simply done with a `find` later; the record is not affected.
 
-The factory attributes `prefetch_processed_match_keys` and `prefetch_processed_lookups` are deprecated; use `prefetch=True` on the fields.
-
 ## 5. Typical Causes of Slow Imports
 
 | Symptom in the statistics | Cause | Remedy |
