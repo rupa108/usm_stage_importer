@@ -215,7 +215,8 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
        `feature/chunk-processing`: `LookupCache`, `chunk_size` in
        `process_all`/`ImportOrchestrator.run`; SQL-Trace-Messung steht noch aus.)*
 2. [x] Den Match-Key vorladen (größter Gewinn). *(`MappingProcessorFactory.prefetch`;
-       Match-Keys mit `processor_func` nur mit `prefetch_processed_match_keys = True`.)*
+       Match-Keys mit `processor_func` nur mit `PlainField(..., prefetch=True)`;
+       das frühere `prefetch_processed_match_keys` an der Factory ist veraltet.)*
        *Literale über `query_literal`/`string_literal` (USM `getAsQueryLiteral`) statt eigener `oql_str`; Match-/Relationsbedingungen via `equals_condition`.*
 3. [x] Tests für Chunk-Modus und `LookupCache`, Pipeline und Fehlerverhalten
        (`tests/unit/test_chunk_processing.py`, `tests/unit/test_factory_pipeline.py`);
@@ -223,7 +224,7 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
        und die Iterator-API erweitert; bestehende Tests auf `RowResult` umgestellt.
 4. [x] Die RelationFields vorladen (Chain-Factories nicht). *(Zweite Stufe in
        `MappingProcessorFactory.prefetch` für `target_lookup_field`; neue Option
-       `lookup_value_func`, vorgeladen nur mit `prefetch_processed_lookups = True`.
+       `lookup_value_func`, vorgeladen nur mit `prefetch=True` am Feld.
        `target_lookup_func` und `processor_func` bleiben unverändert und werden
        nicht vorgeladen. Siehe „Umgesetzt: Relationen vorladen“.)*
 5. [ ] Key-Blöcke für neue Objekte; `updateOnDatabase` für Reconciler und
@@ -326,9 +327,16 @@ neue Objekte lief nicht.
   und Feld statt eines `find` pro Wert und Chunk.
 - Neue Option `RelationField(lookup_value_func=...)`: berechnet den
   Vergleichswert für `target_lookup_field` (z. B. einen Hash). Vorgeladen nur
-  mit `prefetch_processed_lookups = True`; die Funktion bekommt dann vorab
+  mit `prefetch=True` am Feld; die Funktion bekommt dann vorab
   einen `LookupContext` mit dem Ziel aus Stufe 1 (`None` bei neuem Ziel). Wirft
   sie, bleibt es für diesen Lookup beim `find`.
+- Der Schalter sitzt am Feld (`prefetch=None/True/False` an `PlainField` als
+  Match-Key und an `RelationField`), weil die Funktion entscheidet, ob sie
+  zweimal laufen darf, und bei Rules jeder Prozessor für seine Felder. Die
+  Factory-Attribute `prefetch_processed_match_keys`/`prefetch_processed_lookups`
+  wirken weiter für Felder mit `prefetch=None`, sind aber veraltet und
+  schreiben einmal pro Factory eine Warnung. Anlass: ein Messlauf, in dem das
+  Factory-Attribut fehlte und jedes Detail einzeln per `find` kam.
 - Bedingungen für `target_lookup_field` jetzt über `equals_condition` (vorher
   selbst gebautes `"%s == '%s'"`; `'` im Wert war nicht sicher).
 - Der Cache hängt an der genauen Bedingung: weicht der Wert beim Mapping vom

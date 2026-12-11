@@ -558,8 +558,8 @@ class AbstractField(object):
     __metaclass__ = ABCMeta
     _creation_counter = 0
 
-    def __init__(self, source_field=None, processor_func=None, match_key=False):
-        # type: (str, callable, bool) -> None
+    def __init__(self, source_field=None, processor_func=None, match_key=False, prefetch=None):
+        # type: (str, callable, bool, bool) -> None
         """
         Initializes the field descriptor.
         Arguments:
@@ -568,16 +568,38 @@ class AbstractField(object):
                 before setting it on the target business object. The signature should be:
                 `processor_func(context: ProcessingContext, source_value: Any) -> Any`
             match_key (bool): Whether this field is a match key for identifying existing target records.
+            prefetch (bool): Whether chunk mode may load the lookup this field
+                drives for the whole chunk ahead of the mapping (see
+                :meth:`can_prefetch`). ``None`` (default): only if no own
+                function computes the lookup value.
         """
         self.source_field = source_field
         self.target_field = None
         self.processor_func = processor_func
         self.match_key = match_key
+        self.prefetch = prefetch
         self._creation_counter = AbstractField._creation_counter
         AbstractField._creation_counter += 1
 
     def set_target_field(self, name):
         self.target_field = name
+
+    def can_prefetch(self, factory_opt_in=False):
+        """
+        Whether :meth:`MappingProcessorFactory.prefetch` may compute the
+        lookup value of this field ahead of the mapping and load the looked-up
+        objects of a whole chunk with one ``in()`` query. Here: the target
+        lookup of a match key.
+
+        * ``prefetch`` set on the field: that decides.
+        * ``prefetch=None``: yes without a ``processor_func``; with one only if
+          the factory opts in with the deprecated
+          ``prefetch_processed_match_keys`` (``factory_opt_in``), because the
+          function then runs twice per record.
+        """
+        if self.prefetch is not None:
+            return self.prefetch
+        return factory_opt_in or not self.processor_func
 
     def set_target_value(self, context):
         """
@@ -1321,7 +1343,7 @@ class LookupContext(object):
       target (:meth:`MappingProcessorFactory.get_target_bo`, prefetch);
     * a ``RelationField``'s ``lookup_value_func`` while
       :meth:`MappingProcessorFactory.prefetch` loads the related objects of a
-      chunk (only with ``prefetch_processed_lookups``).
+      chunk (only for fields with ``prefetch=True``).
 
     It offers the read side of :class:`ProcessingContext` (``source``,
     ``target``, ``transaction``, ``lookup_cache``, ``is_create``,
@@ -1496,8 +1518,8 @@ class MappingProcessor(AbstractProcessor):
 class PlainField(AbstractField):
     """A descriptor for mapping simple, direct field-to-field values."""
 
-    def __init__(self, source_field, processor_func=None, match_key=False, **kwargs):
-        # type: (str, callable, bool, **Any) -> None
+    def __init__(self, source_field, processor_func=None, match_key=False, prefetch=None, **kwargs):
+        # type: (str, callable, bool, bool, **Any) -> None
         """
         Initializes the field descriptor.
         Arguments:
@@ -1505,8 +1527,19 @@ class PlainField(AbstractField):
             processor_func (callable): An optional function that processes the value
                 before setting it on the target business object. The signature should be:
                 `processor_func(context: ProcessingContext, source_value: Any) -> Any`
+            match_key (bool): The field identifies the target object.
+            prefetch (bool): Only for a match key. In chunk mode the targets of
+                a chunk are loaded with one ``in()`` query instead of one
+                ``find`` each. ``None`` (default): only without a
+                ``processor_func``. ``True``: also with one; the function then
+                runs twice per record (once ahead of the mapping with a
+                :class:`LookupContext`) and must be free of side effects.
+                ``False``: never.
         """
-        super(PlainField, self).__init__(source_field=source_field, processor_func=processor_func, match_key=match_key, **kwargs)
+        if prefetch is not None and not match_key:
+            raise AssertionError("'prefetch' only applies to a match key (match_key=True).")
+        super(PlainField, self).__init__(source_field=source_field, processor_func=processor_func,
+                                         match_key=match_key, prefetch=prefetch, **kwargs)
 
     def get_processed_value(self, context):
         source_bo = context.get_source()
@@ -1552,7 +1585,7 @@ class RelationField(AbstractField):
        computed first (e.g. a hash over several fields). In chunk mode these
        lookups are loaded for the whole chunk with ``in()`` queries (see
        :meth:`MappingProcessorFactory.prefetch`; with ``lookup_value_func``
-       only if the factory opts in via ``prefetch_processed_lookups``).
+       only if the field sets ``prefetch=True``).
     2. ``target_lookup_func``: a function builds an arbitrary condition. Costs
        one ``find`` per distinct condition (per chunk in chunk mode); cannot
        be prefetched.
@@ -1565,7 +1598,7 @@ class RelationField(AbstractField):
     that need it do not create it again.
     """
     def __init__(self, source_field, target_bo_name, target_lookup_field=None, on_not_found_create=None,
-                 processor_func=None, target_lookup_func=None, lookup_value_func=None, **kwargs):
+                 processor_func=None, target_lookup_func=None, lookup_value_func=None, prefetch=None, **kwargs):
         """
         Args:
             source_field (str): Field of the source record that holds the
@@ -1602,17 +1635,30 @@ class RelationField(AbstractField):
                   lookup value (an ObjectLink is cleared).
 
                 Unlike ``target_lookup_func`` the lookup stays an equality on
-                one attribute, so chunk mode can prefetch it. The function
-                must then be free of side effects, because it also runs during
-                the prefetch (see
-                :attr:`MappingProcessorFactory.prefetch_processed_lookups` and
-                :class:`LookupContext`).
+                one attribute, so chunk mode can prefetch it (``prefetch``).
+            prefetch (bool): Whether chunk mode loads the lookups of this field
+                for the whole chunk with ``in()`` queries ahead of the mapping
+                (see :meth:`MappingProcessorFactory.prefetch`):
+
+                * ``None`` (default): yes for a plain ``target_lookup_field``,
+                  no with a ``lookup_value_func``.
+                * ``True``: also with a ``lookup_value_func``. The function
+                  then runs twice per record, once ahead of the mapping with
+                  a :class:`LookupContext`, and must be free of side effects.
+                * ``False``: never; every distinct value costs one ``find``
+                  per chunk.
+
+                Lookups via ``target_lookup_func`` or ``processor_func`` cannot
+                be prefetched; ``prefetch=True`` is rejected there.
             **kwargs: Attribute values for the link object of an N:M
                 CollectionLink (plain values or :class:`ValueSource`).
         """
-        super(RelationField, self).__init__(source_field, processor_func)
+        super(RelationField, self).__init__(source_field, processor_func, prefetch=prefetch)
         if target_lookup_field and target_lookup_func:
             raise AssertionError("Either define 'target_lookup_field' or 'target_lookup_func', never both!")
+        if prefetch and (not target_lookup_field or processor_func or target_lookup_func):
+            raise AssertionError("'prefetch=True' needs a lookup by 'target_lookup_field'; lookups via "
+                                 "'processor_func' or 'target_lookup_func' cannot be prefetched.")
         if lookup_value_func and not target_lookup_field:
             raise AssertionError("'lookup_value_func' needs 'target_lookup_field': its result is compared with that attribute.")
         if lookup_value_func and processor_func:
@@ -1679,18 +1725,23 @@ class RelationField(AbstractField):
             return self.lookup_value_func(context, lookup_value)
         return lookup_value
 
-    def can_prefetch(self, with_lookup_value_func=False):
+    def can_prefetch(self, factory_opt_in=False):
         """
-        True if :meth:`MappingProcessorFactory.prefetch` can load the lookups
-        of this field for a whole chunk: they must be an equality on
-        ``target_lookup_field``. Lookups via ``processor_func`` or
-        ``target_lookup_func`` cannot be prefetched. With a
-        ``lookup_value_func`` only if ``with_lookup_value_func`` is true,
-        because the function then runs twice per record.
+        Whether :meth:`MappingProcessorFactory.prefetch` loads the lookups of
+        this field for a whole chunk. They must be an equality on
+        ``target_lookup_field``; lookups via ``processor_func`` or
+        ``target_lookup_func`` never are. Otherwise:
+
+        * ``prefetch`` set on the field: that decides.
+        * ``prefetch=None``: yes without a ``lookup_value_func``; with one
+          only if the factory opts in with the deprecated
+          ``prefetch_processed_lookups`` (``factory_opt_in``).
         """
         if not self.target_lookup_field or self.processor_func or self.target_lookup_func:
             return False
-        return with_lookup_value_func or not self.lookup_value_func
+        if self.prefetch is not None:
+            return self.prefetch
+        return factory_opt_in or not self.lookup_value_func
 
     def map_value(self, context):
         """Resolve the related BO for this mapping and store it on the context.
@@ -1874,7 +1925,7 @@ class StaticRelationField(RelationField):
     def get_lookup_value(self, context):
         return self._lookup_value
 
-    def can_prefetch(self, with_lookup_value_func=False):
+    def can_prefetch(self, factory_opt_in=False):
         """Never: the related object is looked up once and then kept on the field."""
         return False
 
@@ -1910,7 +1961,7 @@ class ChainedRelationField(RelationField):
         super(ChainedRelationField, self).__init__(
             source_field, target_bo_name, **kwargs)
 
-    def can_prefetch(self, with_lookup_value_func=False):
+    def can_prefetch(self, factory_opt_in=False):
         """Never: the chained factory resolves the related object."""
         return False
 
@@ -2231,14 +2282,16 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
             The signature of the matcher function should be:
             `matcher(staging_record: Any) -> bool`
     """
-    #: Prefetch match keys that have a ``processor_func`` (see :meth:`prefetch`).
-    #: Only enable if those functions are free of side effects.
+    #: Deprecated, use ``PlainField(..., match_key=True, prefetch=True)``.
+    #: Prefetches match keys with a ``processor_func`` of all processors
+    #: whose field leaves ``prefetch`` at ``None``. Logs a warning once per
+    #: factory.
     prefetch_processed_match_keys = False
 
-    #: Prefetch ``RelationField`` lookups that use a ``lookup_value_func`` (see
-    #: :meth:`prefetch`). The function then runs twice per record, once ahead
-    #: of the mapping with a :class:`LookupContext`. Only enable if it is free
-    #: of side effects.
+    #: Deprecated, use ``RelationField(..., lookup_value_func=f, prefetch=True)``.
+    #: Prefetches ``RelationField`` lookups with a ``lookup_value_func`` of
+    #: all processors whose field leaves ``prefetch`` at ``None``. Logs a
+    #: warning once per factory.
     prefetch_processed_lookups = False
 
     def __init__(self, repository, default_processor_class=None, target_bo_name=None, source_key=None, target_key=None, rules=None):
@@ -2251,6 +2304,8 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         #: ``(target_type, condition, trl_type)`` of the last :meth:`get_target_bo`
         #: call; lets :meth:`resolve_target` register a new target in the cache.
         self._last_target_lookup = None
+        #: Whether :meth:`_warn_deprecated_prefetch_switches` already ran.
+        self._prefetch_switches_checked = False
 
     @classmethod
     def as_chained(cls, default_processor_class=None, rules=None):
@@ -2363,20 +2418,23 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         :meth:`prepare_source_record` changes the record) only costs a
         ``find``.
 
-        Other user functions run here a second time per record only if the
-        factory opts in:
+        Other user functions run here a second time per record only if
+        their field opts in with ``prefetch=True`` (see
+        :meth:`AbstractField.can_prefetch`, :meth:`RelationField.can_prefetch`):
 
-        * a match key's ``processor_func`` with
-          :attr:`prefetch_processed_match_keys`;
-        * a ``RelationField``'s ``lookup_value_func`` with
-          :attr:`prefetch_processed_lookups`. It gets a
+        * a match key's ``processor_func``;
+        * a ``RelationField``'s ``lookup_value_func``. It gets a
           :class:`LookupContext` whose ``target`` is the target found in
           stage 1, or ``None`` for a new target. If it raises, that lookup is
           left to ``find``.
+
+        The factory-wide switches :attr:`prefetch_processed_match_keys` and
+        :attr:`prefetch_processed_lookups` still work but are deprecated.
         """
         cache = self.lookup_cache
         if cache is None:
             return
+        self._warn_deprecated_prefetch_switches()
         records = self._prefetch_targets(tr, chunk, cache)
         self._prefetch_related(tr, records, cache)
 
@@ -2427,17 +2485,27 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
             result.append((source_record, processor_class, target_bo))
         return result
 
+    def _warn_deprecated_prefetch_switches(self):
+        """Logs once per factory which deprecated prefetch switches are on."""
+        if self._prefetch_switches_checked:
+            return
+        self._prefetch_switches_checked = True
+        for name, field_hint in (("prefetch_processed_match_keys", "PlainField(..., match_key=True, prefetch=True)"),
+                                 ("prefetch_processed_lookups", "RelationField(..., prefetch=True)")):
+            if getattr(self, name):
+                log_("%s.%s is deprecated, set %s on the fields instead." % (type(self).__name__, name, field_hint),
+                     LOG_WARN)
+
     def _get_prefetch_target_lookup(self, tr, source_record, processor_class):
         # type: (ApiTransaction, ApiBObject, type) -> tuple
         """
         ``(target_type, condition, trl_type, target_key, key_value)`` of the
         target lookup of a record, or ``None`` if it is not prefetched (empty
-        key, or a match key ``processor_func`` without
-        :attr:`prefetch_processed_match_keys`).
+        key, or the match key does not allow it, see
+        :meth:`AbstractField.can_prefetch`).
         """
         match_key_field, source_key, target_key, target_type = self._get_match_spec(processor_class)
-        if (match_key_field and match_key_field.processor_func
-                and not self.prefetch_processed_match_keys):
+        if match_key_field and not match_key_field.can_prefetch(self.prefetch_processed_match_keys):
             return None
         key_value = self._get_match_key_value(tr, source_record, match_key_field, source_key, target_key)
         if not key_value:
@@ -2507,7 +2575,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         # KNOWN ERROR: if the target type is only defined on the factory
         # (target_bo_name) and not in the processor's Meta, generate_key() is
         # None and createBO() gets None. Not fixed on purpose: target
-        # information on the factory is to be deprecated (README, Known issues).
+        # information on the factory is to be deprecated (TODO.md).
         generate_key = self.generate_key if self.generate_key is not None else processor_class.generate_key()
         target_type = processor_class.meta.target_type or self.target_type
         target_bo = target_type.createBO(tr, generate_key)
