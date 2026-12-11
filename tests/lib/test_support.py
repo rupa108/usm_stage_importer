@@ -48,6 +48,8 @@ def install_fake_usm_module():
             sys.modules[name] = mod
 
     api = types.ModuleType("de.usu.s3.api")
+    # The framework reads the LOG_*/TRL_* constants from Application.
+    api.Application = fake_bo.FakeVMApi
     api.ApiBObject = fake_bo.FakeBo
     api.ApiTransaction = fake_bo.FakeTransaction
     api.ApiBOType = fake_bo.FakeBOType
@@ -79,8 +81,19 @@ class _FakeFrom(object):
             raise ImportError("Fake vm.core.api has no class %s.%s" % (self.package, name))
 
 
+def _get_vm():
+    """Fake ``vm.core.api.getVM``: the ``VM`` builtin (USM walks the frame stack)."""
+    return _builtins_module().VM
+
+
+def _get_transaction():
+    """Fake ``vm.core.api.getTransaction``."""
+    return _builtins_module().transaction
+
+
 def install_fake_vm_core_api():
-    """Register a fake ``vm.core.api`` module (``From``/``Import``).
+    """Register a fake ``vm.core.api`` module (``From``/``Import``,
+    ``getVM``/``getTransaction``).
 
     The framework does ``from vm.core.api import From, Import`` and resolves
     ``S3ConversionException`` through ``From(...).Import(...)`` at import time.
@@ -94,6 +107,8 @@ def install_fake_vm_core_api():
     core_api = types.ModuleType("vm.core.api")
     core_api.From = _FakeFrom
     core_api.Import = None  # imported by the framework, not used
+    core_api.getVM = _get_vm
+    core_api.getTransaction = _get_transaction
     sys.modules["vm.core.api"] = core_api
     sys.modules["vm.core"].api = core_api
 

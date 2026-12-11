@@ -221,6 +221,76 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
        (`tests/unit/test_chunk_processing.py`, `tests/unit/test_factory_pipeline.py`);
        Fake-Harness um `vm.core.api`, `getFunctionProvider`, `in()`-Bedingungen
        und die Iterator-API erweitert; bestehende Tests auf `RowResult` umgestellt.
-4. [ ] Die RelationFields (und Chain-Factories) vorladen.
+4. [ ] Die RelationFields (und Chain-Factories) vorladen. *(Zurückgestellt, siehe
+       „Messungen“: `target_lookup_func` soll nicht eingeschränkt werden.)*
 5. [ ] Key-Blöcke für neue Objekte; `updateOnDatabase` für Reconciler und
        Statusmarkierung.
+
+## Messungen mit produktionsnaher Last (PASS-Import, 11.12.2026)
+
+Gesamtlauf mit ca. 52.000 Staging-Zeilen, `chunk_size` vermutlich 500, ohne
+Reconciliation und Folge-Workflows:
+
+| | ohne Chunks | mit Chunks |
+|---|---|---|
+| Factory 1 (`VulnerabilityProcessor`) | 4:48 | 3:50 |
+| Factory 2 (`VulnerabilityMgtProcessor`) | 19:26 | 16:13 |
+| Gesamt | 24:14 | 20:03 (−17 %) |
+
+Thread-Dumps (Script-Thread zu 60–90 % auf der CPU, also ein Kern voll):
+
+- Factory 1 (20 Stichproben): 10× `find` der CVE-Relation (inkl. JDBC-Rollback
+  beim Freigeben der Session), 3× `createFilterForNewObjects`, 3× `log_` über
+  den `VM`-Proxy (`vm.core.upperframe` läuft bei jedem `VM.x` den ganzen
+  Python-Stack ab).
+- Factory 2 (40 Stichproben): **32× `createFilterForNewObjects`**, fast immer
+  beim Durchlaufen einer internen HashMap in `S3Transaction.selectNewlyCreated`.
+  ANNAHME: Die Methode durchläuft alle in der Transaktion registrierten Objekte;
+  die Transaktion wächst über den Lauf (`doCommitResume` entfernt nichts).
+  Prüfskript: `measure_new_object_filter.py` (nur lesend).
+
+## Umgesetzt: `get_bo` ohne ständiges `createFilterForNewObjects`
+
+Vorbild BOA `findFirst` (dort ist die Suche in neuen Objekten optional und
+kommt nach `find`):
+
+1. Reihenfolge: Cache-Treffer → `find` → **nur wenn nichts gefunden**
+   `createFilterForNewObjects`.
+2. Was das Framework selbst anlegt, kommt als Treffer unter seiner Bedingung in
+   den Cache (`LookupCache.add_created`): neue Ziele aus `resolve_target`,
+   Rückgaben von `on_not_found_create` (auch reaktivierte Objekte). Wird ein
+   neues Ziel nach `ValidationError` wieder entfernt, vergisst der Cache es
+   (`LookupCache.discard`).
+3. Cache-Eintrag „nicht gefunden“: trotzdem `createFilterForNewObjects`
+   (Objekte aus eigenem Code, z. B. `post_process`).
+4. Verhaltensänderungen: Passt ein Objekt aus der Datenbank und ein neues aus
+   der Transaktion, gewinnt das aus der Datenbank. `strict` meldet eine
+   mehrdeutige Datenbank-Suche jetzt auch dann, wenn zusätzlich ein neues
+   Objekt passt.
+5. Statistik im Log: `new-object checks` und `registered new objects`.
+6. Tests mit einem Fake-Pool für noch nicht committete Objekte
+   (`fake_bo.NEW_OBJECTS`): dasselbe neue Ziel bzw. dieselbe neue Relation
+   zweimal in einem Chunk und ohne Chunks, Commit zwischen Chunks,
+   `ValidationError` auf neuem Ziel.
+
+Ohne die Prüfung entstünden Dubletten, wenn mehrere Zeilen im selben
+Commit-Fenster dasselbe **neue** Objekt brauchen (in Debug-Läufen nie gesehen,
+weil dort fast alles schon existierte).
+
+## Umgesetzt: Zugriffe auf `VM`
+
+In einer Library ist `VM` ein Proxy (`vm.core.upperframe`), der bei **jedem**
+`VM.x` den Python-Stack bis zum Workflow-Skript abläuft und pro Frame
+`f_locals` erzeugt.
+
+- `LOG_*`/`TRL_*` als Modulkonstanten aus `de.usu.s3.api.Application`
+  (statische Konstanten, kein Stack-Durchlauf).
+- `bound_vm()`: löst `VM` einmal pro Lauf über `vm.core.api.getVM` auf und
+  bindet es pro Thread; `process_all`, `Reconciler.run` und
+  `ImportOrchestrator.run` binden selbst. Framework-Code nutzt `_vm()`.
+- `ImportOrchestrator` ohne `tr`: die echte Transaktion über
+  `vm.core.api.getTransaction` statt des `transaction`-Proxys.
+- `set_log_level(level)`: optionaler Schwellenwert im Framework (Standard:
+  alles durchlassen); weniger wichtige Meldungen gehen gar nicht erst an USM.
+- ANNAHME: `getVM`/`getTransaction` gibt es in `vm.core.api` auch unter USM
+  5.5 HF06 (Referenz 5.3); sonst greift der langsame, aber korrekte Proxy.

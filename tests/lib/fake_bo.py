@@ -145,6 +145,7 @@ class FakeBo(dict):
         self['__type'] = bo_type
         self._bo_type_obj = bo_type_obj
         self._removed = False
+        self._new = False
         FakeBo._moniker_counter += 1
         self._moniker = "%s:%d" % (bo_type, FakeBo._moniker_counter)
 
@@ -212,6 +213,35 @@ class FakeFindResult(object):
 
     def isEmpty(self):
         return len(self._matches) == 0
+
+
+class NewObjectPool(object):
+    """Opt-in emulation of objects created in the transaction but not
+    committed yet: ``find`` and iterators do not see them,
+    ``createFilterForNewObjects`` does, ``FakeTransaction.doCommitResume``
+    commits them. Disabled by default (then every object is visible to
+    ``find``); :meth:`FakeVMApi.reset` disables it again."""
+
+    def __init__(self):
+        self.enabled = False
+        self._objects = []
+
+    def add(self, bo):
+        if self.enabled:
+            bo._new = True
+            self._objects.append(bo)
+
+    def commit(self):
+        for bo in self._objects:
+            bo._new = False
+        del self._objects[:]
+
+    def reset(self):
+        self.commit()
+        self.enabled = False
+
+
+NEW_OBJECTS = NewObjectPool()
 
 
 class FakeFilter(object):
@@ -307,16 +337,18 @@ class FakeBOType(object):
             FakeBo._moniker_counter += 1
             bo.getBOField(self.business_key_attr).setValue("KEY-%d" % FakeBo._moniker_counter)
         self._store.append(bo)
+        NEW_OBJECTS.add(bo)
         return bo
 
     # --- querying -------------------------------------------------------------
-    def _matches(self, condition):
+    def _matches(self, condition, new=False):
+        """Committed objects (``new=False``) or new ones (``new=True``) matching ``condition``."""
         if not condition:
-            return [bo for bo in self._store if not bo._removed]
+            return [bo for bo in self._store if not bo._removed and bo._new == new]
         field, values = _parse_condition(condition)
         result = []
         for bo in self._store:
-            if bo._removed:
+            if bo._removed or bo._new != new:
                 continue
             if field in bo and _as_text(bo.getBOField(field).getValue()) in values:
                 result.append(bo)
@@ -326,9 +358,8 @@ class FakeBOType(object):
         return FakeFindResult(self._matches(condition))
 
     def createFilterForNewObjects(self, tr, condition):
-        # In these fakes there is no separate "new/uncommitted" pool, so the
-        # filter is always empty and lookups fall through to find().
-        return FakeFilter([])
+        # Empty unless the NEW_OBJECTS pool is enabled.
+        return FakeFilter(self._matches(condition, new=True))
 
     def createIterator(self, tr, condition=""):
         return FakeIterator(self._matches(condition), condition)
@@ -405,6 +436,7 @@ class FakeTransaction(object):
 
     def doCommitResume(self):
         self.commit_count += 1
+        NEW_OBJECTS.commit()
 
 
 # ==============================================================================
@@ -414,19 +446,22 @@ class FakeTransaction(object):
 class FakeVMApi(object):
     """Stand-in for the global ``VM`` object used throughout the framework."""
 
-    # Logging levels
-    LOG_INFO = 10
-    LOG_WARN = 20
-    LOG_ERROR = 30
-    LOG_DEBUG = 40
-    LOG_EXCEPTION = 50
-    LOG_FINE = 60
-    LOG_FINER = 70
-    LOG_FINEST = 80
+    # Logging levels, values as documented for Application.persistentLogMessage
+    # (smaller = more important; LOG_FINE is a synonym for LOG_DEBUG).
+    LOG_EXCEPTION = 0
+    LOG_ERROR = 1
+    LOG_WARN = 2
+    LOG_INFO = 3
+    LOG_CONFIG = 4
+    LOG_DEBUG = 5
+    LOG_FINE = 5
+    LOG_FINER = 6
+    LOG_FINEST = 7
 
     # TRL constants
     TRL_ALL = "TRL_ALL"
     TRL_CURRENT = "TRL_CURRENT"
+    TRL_HISTORIC = "TRL_HISTORIC"
 
     def __init__(self):
         self._stores = {}
@@ -442,6 +477,7 @@ class FakeVMApi(object):
         for store in self._stores.values():
             del store[:]
         del self.log_messages[:]
+        NEW_OBJECTS.reset()
 
     def configure_type(self, name, business_key_attr=None, object_link_fields=None, collection_fields=None):
         """Register metadata for a BO type so links/keys behave correctly."""
