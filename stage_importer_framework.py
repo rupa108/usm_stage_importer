@@ -143,6 +143,10 @@ class bound_vm(object):
     shared by all sessions of the server.
     """
 
+    def __init__(self):
+        #: The binding before ``__enter__``, restored by ``__exit__``.
+        self._previous = None
+
     def __enter__(self):
         self._previous = getattr(_bound, "vm", None)
         if self._previous is None:
@@ -635,6 +639,11 @@ class AbstractProcessorMetaclass(ABCMeta):
             meta.include_inactive = False
         meta.trl_type = TRL_ALL if meta.include_inactive else TRL_CURRENT
 
+        if not hasattr(meta, "target_type"):
+            # MappingProcessorMetaclass sets it from ``target_bo_name``. None:
+            # the processor has no own target type, the factory's is used.
+            meta.target_type = None
+
         return super(AbstractProcessorMetaclass, mcs).__new__(mcs, name, bases, attrs)
 
     @classmethod
@@ -721,15 +730,16 @@ class AbstractProcessor(object):
     """Base class for processing a single record and tracking touched objects."""
     __metaclass__ = AbstractProcessorMetaclass
 
-    #: Set by the factory in chunk mode (see :class:`LookupCache`).
-    lookup_cache = None
-
     def __init__(self, tr, source_bo, target_bo, **kwargs):
         self.transaction = tr
         self.source = source_bo
         self.target = target_bo
         self._touched_objects = set()
         self.message = ""
+        #: The factory's :class:`LookupCache` in chunk mode, otherwise ``None``.
+        #: Set by the factory after :meth:`AbstractFactory.build_processor`,
+        #: so an overridden ``build_processor`` need not pass it on.
+        self.lookup_cache = None
 
     @abstractmethod
     def process(self):
@@ -864,20 +874,33 @@ class AbstractFactory(object):
     """
     __metaclass__ = ABCMeta
 
-    #: Active only while :meth:`process_all` runs in chunk mode.
-    lookup_cache = None
-
     def __init__(self, source_repository, default_processor_class=None, rules=None):
         # type: (AbstractRepository, AbstractProcessor, List[Callable]) -> None
         self._check_constructor_args(source_repository=source_repository, default_processor_class=default_processor_class, rules=rules)
+        self._init_state(source_repository, default_processor_class, rules, is_chained=False)
+
+    def _init_state(self, source_repository, default_processor_class, rules, is_chained):
+        # type: (AbstractRepository, AbstractProcessor, List[Callable], bool) -> None
+        """
+        Sets the complete instance state of the factory. Called by
+        ``__init__`` and by alternative constructors that bypass it
+        (:meth:`MappingProcessorFactory.as_chained`), so every factory starts
+        with the same attributes.
+
+        Subclasses that add state which must also exist on chained factories
+        extend this method (and call ``super()``) instead of ``__init__``.
+        """
         self.repository = source_repository
-        self.is_chained = False
+        self.is_chained = is_chained
         self.default_processor_class = default_processor_class
         self.rules = rules if rules else []
         self.processed_count = 0
         self.skipped_count = 0
         self.failed_count = 0
         self.active_target_keys = set()
+        #: The :class:`LookupCache` while :meth:`process_all` runs in chunk
+        #: mode (a chained factory borrows its parent's), otherwise ``None``.
+        self.lookup_cache = None
 
     @staticmethod
     def _check_constructor_args(source_repository=None, default_processor_class=None, rules=None):
@@ -1264,7 +1287,7 @@ class ProcessingContext(object):
     @property
     def lookup_cache(self):
         """The factory's :class:`LookupCache` in chunk mode, otherwise ``None``."""
-        return getattr(self.processor, "lookup_cache", None)
+        return self.processor.lookup_cache
 
     @property
     def is_create(self):
@@ -1423,12 +1446,18 @@ class MappingProcessor(AbstractProcessor):
 
     @classmethod
     def generate_key(cls):
-        if cls._generate_key is None:
-            target_type = getattr(cls.meta, "target_type", None)
-            if target_type:
-                return True if target_type.getBusinessKeyAttrName() else False
-        else:
-            cls._generate_key
+        """
+        Whether a new target BO gets a generated business key
+        (``createBO(tr, generate_key)``): ``_generate_key`` if a subclass sets
+        it, otherwise ``True`` if the target type has a business key
+        attribute. ``None`` if neither is known (no own target type).
+        """
+        if cls._generate_key is not None:
+            return cls._generate_key
+        target_type = cls.meta.target_type
+        if target_type:
+            return True if target_type.getBusinessKeyAttrName() else False
+        return None
 
     def get_pending_value(self, field_name):
         # type: (str) -> Any
@@ -1759,7 +1788,7 @@ class RelationField(AbstractField):
     def get_or_create_related_bo(self, context, condition, lookup_value):
         tr = context.transaction
         trl_type = type(context.processor).meta.trl_type
-        cache = getattr(context, "lookup_cache", None)
+        cache = context.lookup_cache
 
         related_bo = _get_bo_strict(tr, self.target_type, condition, cache, trl_type=trl_type)
 
@@ -2212,14 +2241,16 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
     #: of side effects.
     prefetch_processed_lookups = False
 
-    #: ``(target_type, condition, trl_type)`` of the last :meth:`get_target_bo`
-    #: call; lets :meth:`resolve_target` register a new target in the cache.
-    _last_target_lookup = None
-
     def __init__(self, repository, default_processor_class=None, target_bo_name=None, source_key=None, target_key=None, rules=None):
         # type: (AbstractRepository, AbstractProcessor, str, str, str, List[Tuple]) -> None
         super(MappingProcessorFactory, self).__init__(repository, default_processor_class=default_processor_class, rules=rules)
         self._setup_mapping(target_bo_name=target_bo_name, source_key=source_key, target_key=target_key)
+
+    def _init_state(self, source_repository, default_processor_class, rules, is_chained):
+        super(MappingProcessorFactory, self)._init_state(source_repository, default_processor_class, rules, is_chained)
+        #: ``(target_type, condition, trl_type)`` of the last :meth:`get_target_bo`
+        #: call; lets :meth:`resolve_target` register a new target in the cache.
+        self._last_target_lookup = None
 
     @classmethod
     def as_chained(cls, default_processor_class=None, rules=None):
@@ -2231,19 +2262,15 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         fact this nested factory has no own repository but gets fed the records from the superior
         repository.
 
-        Subclasses that need additional state initialized for chained processing should
-        override :meth:`_init_chained` (which is called by this constructor) rather than
-        re-implementing ``as_chained``.
+        It bypasses ``__init__``: the instance state comes from
+        :meth:`_init_state`, which ``__init__`` calls as well, the mapping
+        configuration from :meth:`_setup_mapping`. Subclasses that need
+        additional state on chained factories extend :meth:`_init_state`
+        rather than re-implementing ``as_chained``.
         """
         inst = cls.__new__(cls)
         inst._check_constructor_args(default_processor_class=default_processor_class, rules=rules)
-        inst.repository = None
-        inst.is_chained = True
-        inst.default_processor_class = default_processor_class
-        inst.rules = rules if rules else []
-        inst.processed_count = 0
-        inst.failed_count = 0
-        inst.active_target_keys = set()
+        inst._init_state(None, default_processor_class, rules, is_chained=True)
         inst._setup_mapping()
         return inst
 
@@ -2251,7 +2278,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         self.generate_key = None
         self.target_type = None
         if self.default_processor_class:
-            self.target_type = getattr(self.default_processor_class.meta, "target_type", None)
+            self.target_type = self.default_processor_class.meta.target_type
 
         if not self.target_type and target_bo_name:
             self.target_type = _vm().getBOType(target_bo_name)
@@ -2264,7 +2291,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
             processor_classes.append(self.default_processor_class)
 
         for cls in processor_classes:
-            rules_target_type = getattr(cls.meta, "target_type", None)
+            rules_target_type = cls.meta.target_type
             assert rules_target_type or self.target_type, \
                 "No target_bo_name on processor class %s. target_bo_name argument must be provided!" % cls.__name__
             field = cls.get_match_key()
@@ -2282,7 +2309,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         match_key_field = processor_class.get_match_key() or self.match_key_field
         source_key = match_key_field.source_field if match_key_field else self.source_key
         target_key = match_key_field.target_field if match_key_field else self.target_key
-        target_type = getattr(processor_class.meta, "target_type", None) or self.target_type
+        target_type = processor_class.meta.target_type or self.target_type
         return match_key_field, source_key, target_key, target_type
 
     @staticmethod
@@ -2477,8 +2504,12 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         target_bo = self.get_target_bo(tr, source_record, processor_class)
         if target_bo:
             return target_bo, False
+        # KNOWN ERROR: if the target type is only defined on the factory
+        # (target_bo_name) and not in the processor's Meta, generate_key() is
+        # None and createBO() gets None. Not fixed on purpose: target
+        # information on the factory is to be deprecated (README, Known issues).
         generate_key = self.generate_key if self.generate_key is not None else processor_class.generate_key()
-        target_type = getattr(processor_class.meta, "target_type", None) or self.target_type
+        target_type = processor_class.meta.target_type or self.target_type
         target_bo = target_type.createBO(tr, generate_key)
         lookup = self._last_target_lookup
         if lookup is not None and self.lookup_cache is not None:
@@ -2588,7 +2619,7 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         # The chained factory borrows the parent's lookup cache (chunk mode), so
         # its lookups are cached and cleared together with the parent's.
         previous_cache = self.lookup_cache
-        self.lookup_cache = getattr(context, "lookup_cache", None)
+        self.lookup_cache = context.lookup_cache
         try:
             result = self.process_row(tr, context.get_source())
         finally:
