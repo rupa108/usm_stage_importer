@@ -122,10 +122,42 @@ status = StaticField(
 Maps to a related business object, with find-or-create capability.
 
 **Arguments:**
-* **`source_field`** (*str*): The source field to read from.
+* **`source_field`** (*str*): The source field to read from. Its value is the *lookup value*.
 * **`target_bo_name`** (*str*): The name of the target BOType.
-* **`target_lookup_field`** (*str*): The field to use for lookup in the target BOType.
-* **`on_not_found_create`** (*dict*): A python dict of values to create the target BO with, if it is not found. This is a simplyfied version for creating related objects. For fully featured approach use the `ChainedRelationField`.
+* **`target_lookup_field`** (*str*): The field to use for lookup in the target BOType (`target_lookup_field == lookup value`).
+* **`lookup_value_func`** (*callable*): `lookup_value_func(context, lookup_value)` computes the value that is compared with `target_lookup_field` instead of the raw lookup value, e.g. a hash. Requires `target_lookup_field`. It is called for every record, also for an empty lookup value. Return `undefined` to leave the target field untouched; an empty result (`None`, `""`) is treated like an empty lookup value (an ObjectLink is cleared).
+* **`target_lookup_func`** (*callable*): `target_lookup_func(context, lookup_value)` returns an arbitrary lookup condition (or `undefined`). Not combinable with `target_lookup_field`.
+* **`processor_func`** (*callable*): `processor_func(context, lookup_value)` returns the related BO itself. Replaces the lookup.
+* **`on_not_found_create`** (*dict or callable*): Creates the related BO if the lookup finds nothing and the lookup value is not empty. A dict maps attributes of the new BO to `ValueSource`s; a callable is called as `on_not_found_create(context, lookup_value)` with the raw lookup value and returns the new BO. This is a simplyfied version for creating related objects. For fully featured approach use the `ChainedRelationField`.
+
+**Performance in chunk mode** (`chunk_size`): the way the related BO is looked up decides what it costs.
+
+| Lookup | Cost per chunk |
+|---|---|
+| `target_lookup_field` | one `in()` query per field, for all records of the chunk |
+| `target_lookup_field` + `lookup_value_func` | one `find` per distinct value; one `in()` query if the factory sets `prefetch_processed_lookups = True` |
+| `target_lookup_func` | one `find` per distinct condition |
+| `processor_func` | whatever the function does; nothing is cached |
+
+With `prefetch_processed_lookups = True` the `lookup_value_func` runs twice per record: once ahead of the mapping (with a `LookupContext`: `context.processor` is `None`, `context.target` is the existing target or `None` for a new one) and once while mapping. It must be free of side effects. If it raises ahead of the mapping, that lookup simply uses `find`.
+
+```python
+def detail_hash(context, value):
+    if value is None:
+        return undefined
+    return make_hash(value, context.target.getBOField("id").getValue())
+
+details = RelationField(
+    source_field="text",
+    target_bo_name="Detail",
+    target_lookup_field="hash",
+    lookup_value_func=detail_hash,
+    on_not_found_create=create_detail,   # gets the raw text
+)
+
+factory = MappingProcessorFactory(repository, default_processor_class=MyProcessor)
+factory.prefetch_processed_lookups = True
+```
 ```python
 create_dict = {
     "typeName": FromSouce("dbType"), 

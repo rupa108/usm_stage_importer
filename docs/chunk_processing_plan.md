@@ -221,8 +221,11 @@ dynamisch gebaute `in()`-Query wird nicht geprüft).
        (`tests/unit/test_chunk_processing.py`, `tests/unit/test_factory_pipeline.py`);
        Fake-Harness um `vm.core.api`, `getFunctionProvider`, `in()`-Bedingungen
        und die Iterator-API erweitert; bestehende Tests auf `RowResult` umgestellt.
-4. [ ] Die RelationFields (und Chain-Factories) vorladen. *(Zurückgestellt, siehe
-       „Messungen“: `target_lookup_func` soll nicht eingeschränkt werden.)*
+4. [x] Die RelationFields vorladen (Chain-Factories nicht). *(Zweite Stufe in
+       `MappingProcessorFactory.prefetch` für `target_lookup_field`; neue Option
+       `lookup_value_func`, vorgeladen nur mit `prefetch_processed_lookups = True`.
+       `target_lookup_func` und `processor_func` bleiben unverändert und werden
+       nicht vorgeladen. Siehe „Umgesetzt: Relationen vorladen“.)*
 5. [ ] Key-Blöcke für neue Objekte; `updateOnDatabase` für Reconciler und
        Statusmarkierung.
 
@@ -294,3 +297,41 @@ In einer Library ist `VM` ein Proxy (`vm.core.upperframe`), der bei **jedem**
   alles durchlassen); weniger wichtige Meldungen gehen gar nicht erst an USM.
 - ANNAHME: `getVM`/`getTransaction` gibt es in `vm.core.api` auch unter USM
   5.5 HF06 (Referenz 5.3); sonst greift der langsame, aber korrekte Proxy.
+
+## Messung nach `get_bo`- und `VM`-Optimierung (11.12.2026, 10:51)
+
+Gleiche Last wie die Läufe von 08:08/08:38 (gleiche Staging-Bedingung,
+identische Lookup-Statistik):
+
+| Lauf | Factory 1 | Factory 2 | Gesamt |
+|---|---|---|---|
+| ohne Chunks (08:08) | 4:48 | 19:26 | 24:14 |
+| Chunks, alter Stand (08:38) | 3:50 | 16:13 | 20:03 |
+| Chunks, neuer Stand (10:51) | 0:51 | 4:54 | 5:45 |
+
+Dumps in Factory 2 (40 Stichproben): kein `createFilterForNewObjects`, kein
+`VM`-Proxy mehr; der Skript-Thread nutzt nur noch ca. 11 % eines Kerns.
+22× `find` für `vulnerabilityMgtDetails` (über `target_lookup_func`, je zur
+Hälfte SELECT und Rollback beim Freigeben der DB-Session), 11× `link_nm` →
+`getCollection()` (Nachladen der Detail-Liste), 3× Commit, 4× Python.
+`new-object checks: 0`: in diesem Lauf existierte alles schon, der Weg für
+neue Objekte lief nicht.
+
+## Umgesetzt: Relationen vorladen
+
+- `MappingProcessorFactory.prefetch` lädt in einer zweiten Stufe die Lookups
+  aller `RelationField`s mit `target_lookup_field` für den ganzen Chunk per
+  `in()` (eine Abfrage pro BO-Typ, Attribut und TRL). Typischer Nutzen:
+  Referenzdaten wie `SystemType`/`SystemClass` kosten eine Abfrage pro Chunk
+  und Feld statt eines `find` pro Wert und Chunk.
+- Neue Option `RelationField(lookup_value_func=...)`: berechnet den
+  Vergleichswert für `target_lookup_field` (z. B. einen Hash). Vorgeladen nur
+  mit `prefetch_processed_lookups = True`; die Funktion bekommt dann vorab
+  einen `LookupContext` mit dem Ziel aus Stufe 1 (`None` bei neuem Ziel). Wirft
+  sie, bleibt es für diesen Lookup beim `find`.
+- Bedingungen für `target_lookup_field` jetzt über `equals_condition` (vorher
+  selbst gebautes `"%s == '%s'"`; `'` im Wert war nicht sicher).
+- Der Cache hängt an der genauen Bedingung: weicht der Wert beim Mapping vom
+  vorab berechneten ab, wird der vorgeladene Eintrag nicht benutzt.
+- Offen: Nachladen von Collections in `link_nm` (`withResolved` beim
+  Vorladen der Ziele), erst nach einer Messung.

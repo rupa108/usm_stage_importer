@@ -329,11 +329,19 @@ class LookupCache(object):
     Per-chunk cache for single-object lookups done via :func:`get_bo`.
 
     Entries are keyed by ``(BO type name, condition string, TRL type)`` and hold
-    a tuple ``(bo_or_None, is_more)``. They come from ``find``, from
-    :meth:`prefetch_equal` and from :meth:`add_created`: objects the framework
-    creates (new targets, ``on_not_found_create``) are registered under the
-    condition they were looked up with, so the next record that needs the same
-    new object gets it from the cache.
+    a tuple ``(bo_or_None, is_more)``. They come from
+
+    * ``find`` (every lookup that was not cached yet),
+    * :meth:`prefetch_equal`, which :meth:`MappingProcessorFactory.prefetch`
+      uses to load the targets and the ``RelationField`` lookups of a whole
+      chunk with ``in()`` queries, and
+    * :meth:`add_created`: objects the framework creates (new targets,
+      ``on_not_found_create``) are registered under the condition they were
+      looked up with, so the next record that needs the same new object gets
+      it from the cache.
+
+    Because the key is the exact condition string, an entry is only ever used
+    for the very lookup it was made for.
 
     A cached "not found" may be outdated by an object created elsewhere in the
     same chunk; :func:`get_bo` therefore still checks the new objects of the
@@ -366,6 +374,11 @@ class LookupCache(object):
         if entry is not None:
             self.hits += 1
         return entry
+
+    def peek(self, bo_type, condition, trl_type):
+        """Like :meth:`get`, but not counted as a cache hit (for the
+        framework's own bookkeeping, e.g. during prefetch)."""
+        return self._entries.get(self._key(bo_type, condition, trl_type))
 
     def put(self, bo_type, condition, trl_type, bo, is_more=False):
         self._entries[self._key(bo_type, condition, trl_type)] = (bo, is_more)
@@ -1275,6 +1288,64 @@ class ProcessingContext(object):
         """
         return self.processor.get_pending_value(field_name)
 
+
+class LookupContext(object):
+    """
+    The context user functions get when a value is computed *before* a record
+    is mapped, i.e. while there is no processor yet:
+
+    * a match key's ``processor_func``, which the factory calls to find the
+      target (:meth:`MappingProcessorFactory.get_target_bo`, prefetch);
+    * a ``RelationField``'s ``lookup_value_func`` while
+      :meth:`MappingProcessorFactory.prefetch` loads the related objects of a
+      chunk (only with ``prefetch_processed_lookups``).
+
+    It offers the read side of :class:`ProcessingContext` (``source``,
+    ``target``, ``transaction``, ``lookup_cache``, ``is_create``,
+    ``is_update``) with these differences, which such a function may have to
+    handle:
+
+    * ``processor`` is ``None``; a function can use this to tell that it runs
+      ahead of the mapping.
+    * ``target`` is the target BO if it is already known (during the prefetch
+      of relations: the target found in the database), otherwise ``None``
+      (new target, or the target was not prefetched).
+    * ``is_create`` is always ``False``; ``is_update`` is ``True`` only if
+      ``target`` is known.
+    * Nothing has been mapped yet: :meth:`get_pending_value` returns
+      ``undefined``.
+    * :meth:`add_touched_object` does nothing.
+    """
+
+    processor = None
+
+    def __init__(self, transaction, source, source_field_name=None, target_field_name=None,
+                 target=None, lookup_cache=None):
+        self.transaction = transaction
+        self.source = source
+        self.target = target
+        self.source_field_name = source_field_name
+        self.target_field_name = target_field_name
+        self.lookup_cache = lookup_cache
+        self.is_create = False
+        self.is_update = target is not None
+
+    def get_source(self):
+        return self.source
+
+    def get_target(self):
+        return self.target
+
+    def get_transaction(self):
+        return self.transaction
+
+    def add_touched_object(self, bo):
+        pass
+
+    def get_pending_value(self, field_name):
+        return undefined
+
+
 class MappingProcessor(AbstractProcessor):
     """Default implementation of a Processor"""
     __metaclass__ = MappingProcessorMetaclass
@@ -1441,19 +1512,90 @@ class StaticField(AbstractField):
 
 class RelationField(AbstractField):
     """
-    A descriptor for mapping a value to a related Business Object.
-    It supports find-or-create logic for the related object.
+    Maps a related business object onto an ObjectLink or CollectionLink of the
+    target, with optional find-or-create.
+
+    The value of ``source_field`` is the *lookup value*. How the related object
+    is determined from it (one way per field), from fastest to most flexible:
+
+    1. ``target_lookup_field``: the object whose ``target_lookup_field`` equals
+       the lookup value. With ``lookup_value_func`` the compared value is
+       computed first (e.g. a hash over several fields). In chunk mode these
+       lookups are loaded for the whole chunk with ``in()`` queries (see
+       :meth:`MappingProcessorFactory.prefetch`; with ``lookup_value_func``
+       only if the factory opts in via ``prefetch_processed_lookups``).
+    2. ``target_lookup_func``: a function builds an arbitrary condition. Costs
+       one ``find`` per distinct condition (per chunk in chunk mode); cannot
+       be prefetched.
+    3. ``processor_func``: a function returns the related object itself. The
+       framework neither caches nor prefetches anything for it.
+
+    If 1. or 2. finds nothing and the lookup value is not empty,
+    ``on_not_found_create`` creates the related object; in chunk mode the new
+    object is registered in the lookup cache, so later records of the chunk
+    that need it do not create it again.
     """
-    def __init__(self, source_field, target_bo_name, target_lookup_field=None, on_not_found_create=None, processor_func=None, target_lookup_func=None, **kwargs):
+    def __init__(self, source_field, target_bo_name, target_lookup_field=None, on_not_found_create=None,
+                 processor_func=None, target_lookup_func=None, lookup_value_func=None, **kwargs):
+        """
+        Args:
+            source_field (str): Field of the source record that holds the
+                lookup value.
+            target_bo_name (str): BO type of the related object.
+            target_lookup_field (str): Attribute of the related object that is
+                compared (``==``) with the lookup value, or with the result of
+                ``lookup_value_func``.
+            on_not_found_create (dict or callable): Creates the related object
+                if the lookup finds nothing and the lookup value is not empty.
+                A dict maps attribute names of the new object to
+                :class:`ValueSource` instances. A callable is called as
+                ``on_not_found_create(context, lookup_value)`` with the *raw*
+                lookup value (also with a ``lookup_value_func``) and returns
+                the related object or ``None``.
+            processor_func (callable): ``processor_func(context, lookup_value)``
+                returns the related object itself, or ``undefined`` to leave
+                the target field untouched. Replaces the lookup.
+            target_lookup_func (callable):
+                ``target_lookup_func(context, lookup_value)`` returns the
+                condition for the lookup, or ``undefined`` to leave the target
+                field untouched. Not combinable with ``target_lookup_field``.
+            lookup_value_func (callable):
+                ``lookup_value_func(context, lookup_value)`` returns the value
+                that is compared with ``target_lookup_field`` instead of the
+                raw lookup value, e.g. a hash. Needs ``target_lookup_field``;
+                has no effect together with ``processor_func`` and is
+                therefore rejected there. It is called for every record, also
+                for an empty lookup value, and may return:
+
+                * a value: the lookup is ``target_lookup_field == value``;
+                * ``undefined``: the target field is left untouched;
+                * ``None`` or another empty value: treated like an empty
+                  lookup value (an ObjectLink is cleared).
+
+                Unlike ``target_lookup_func`` the lookup stays an equality on
+                one attribute, so chunk mode can prefetch it. The function
+                must then be free of side effects, because it also runs during
+                the prefetch (see
+                :attr:`MappingProcessorFactory.prefetch_processed_lookups` and
+                :class:`LookupContext`).
+            **kwargs: Attribute values for the link object of an N:M
+                CollectionLink (plain values or :class:`ValueSource`).
+        """
         super(RelationField, self).__init__(source_field, processor_func)
         if target_lookup_field and target_lookup_func:
             raise AssertionError("Either define 'target_lookup_field' or 'target_lookup_func', never both!")
+        if lookup_value_func and not target_lookup_field:
+            raise AssertionError("'lookup_value_func' needs 'target_lookup_field': its result is compared with that attribute.")
+        if lookup_value_func and processor_func:
+            raise AssertionError("'lookup_value_func' has no effect together with 'processor_func', "
+                                 "which returns the related object itself.")
         self.target_bo_name = target_bo_name
         self.target_type = _vm().getBOType(target_bo_name)
         self.target_lookup_field = target_lookup_field
         self.on_not_found_create = on_not_found_create
         self.generate_key = True if self.target_type.getBusinessKeyAttrName() else False
         self.target_lookup_func = target_lookup_func
+        self.lookup_value_func = lookup_value_func
         self.kwargs = kwargs
 
     def _create_related_bo(self, context, lookup_value):
@@ -1490,8 +1632,36 @@ class RelationField(AbstractField):
         return new_bo
 
     def get_lookup_value(self, context):
+        """The raw lookup value: the value of ``source_field`` on the source record."""
         source_bo = context.get_source()
         return source_bo.getBOField(self.source_field).getValue()
+
+    def get_target_lookup_value(self, context, lookup_value):
+        """
+        The value compared with ``target_lookup_field``: the result of
+        ``lookup_value_func(context, lookup_value)`` if one is configured,
+        otherwise ``lookup_value`` unchanged.
+
+        Used by :meth:`get_processed_value` and, ahead of the mapping, by
+        :meth:`MappingProcessorFactory.prefetch` (then with a
+        :class:`LookupContext`).
+        """
+        if self.lookup_value_func:
+            return self.lookup_value_func(context, lookup_value)
+        return lookup_value
+
+    def can_prefetch(self, with_lookup_value_func=False):
+        """
+        True if :meth:`MappingProcessorFactory.prefetch` can load the lookups
+        of this field for a whole chunk: they must be an equality on
+        ``target_lookup_field``. Lookups via ``processor_func`` or
+        ``target_lookup_func`` cannot be prefetched. With a
+        ``lookup_value_func`` only if ``with_lookup_value_func`` is true,
+        because the function then runs twice per record.
+        """
+        if not self.target_lookup_field or self.processor_func or self.target_lookup_func:
+            return False
+        return with_lookup_value_func or not self.lookup_value_func
 
     def map_value(self, context):
         """Resolve the related BO for this mapping and store it on the context.
@@ -1502,8 +1672,9 @@ class RelationField(AbstractField):
 
         1. ``processor_func`` — custom callable that returns the related BO,
            ``undefined`` to skip the mapping, or a falsy value if no result.
-        2. ``target_lookup_field`` — build a simple equality condition against
-           the configured field and query for the related BO.
+        2. ``target_lookup_field`` — an equality condition on that attribute
+           with the lookup value, or with the result of ``lookup_value_func``
+           (see :meth:`get_target_lookup_value`).
         3. ``target_lookup_func`` — custom callable that builds the query
            condition dynamically.
 
@@ -1549,11 +1720,12 @@ class RelationField(AbstractField):
 
         Returns one of:
 
-        * ``CLEAR_LINK`` — the source lookup value is empty and no
-          ``target_lookup_func`` is configured, or the lookup found nohting and
-          nothis is created.
+        * ``CLEAR_LINK`` — the lookup value (with ``lookup_value_func``: its
+          result) is empty and no ``target_lookup_func`` is configured, or the
+          lookup found nothing and nothing is created.
         * A related BO instance — resolved successfully.
-        * ``undefined`` — nothing actionable (target_lookup_fuc or processer_func return undefined).
+        * ``undefined`` — nothing actionable (``target_lookup_func``,
+          ``lookup_value_func`` or ``processor_func`` returned ``undefined``).
 
         Args:
             context: The mapping context providing access to the source BO,
@@ -1563,8 +1735,14 @@ class RelationField(AbstractField):
         if self.processor_func:
             return self.processor_func(context, lookup_value)
 
-        if self.target_lookup_field and lookup_value:
-            condition = "%s == '%s'" % (self.target_lookup_field, lookup_value)
+        if self.target_lookup_field:
+            target_lookup_value = self.get_target_lookup_value(context, lookup_value)
+            if target_lookup_value is undefined:
+                return undefined
+            if not target_lookup_value:
+                return CLEAR_LINK
+            # MappingProcessorFactory.prefetch stores its results under exactly this string.
+            condition = equals_condition(self.target_lookup_field, target_lookup_value)
         elif self.target_lookup_func:
             condition = self.target_lookup_func(context, lookup_value)
         elif not lookup_value:
@@ -1667,6 +1845,10 @@ class StaticRelationField(RelationField):
     def get_lookup_value(self, context):
         return self._lookup_value
 
+    def can_prefetch(self, with_lookup_value_func=False):
+        """Never: the related object is looked up once and then kept on the field."""
+        return False
+
     def get_processed_value(self, context):
         if not self._related_bo:
             self._related_bo = super(StaticRelationField, self).get_processed_value(context)
@@ -1698,6 +1880,10 @@ class ChainedRelationField(RelationField):
 
         super(ChainedRelationField, self).__init__(
             source_field, target_bo_name, **kwargs)
+
+    def can_prefetch(self, with_lookup_value_func=False):
+        """Never: the chained factory resolves the related object."""
+        return False
 
     def map_value(self, context):
         lookup_value = self.get_lookup_value(context)
@@ -1833,6 +2019,12 @@ class _RulesMixin(object):
         the rules, falling back to the default processor class. Returns
         ``None`` if nothing matches; raises :class:`AmbiguousProcessorError` if
         more than one rule matches.
+
+        Rules are ``(matcher, processor_class)`` tuples, ``matcher(record)``
+        returns ``True`` if the processor is responsible for the record. In
+        chunk mode the matchers also run during
+        :meth:`MappingProcessorFactory.prefetch`, so they must be free of side
+        effects.
         """
         return self._get_processor_class(tr, source_record)
 
@@ -2014,6 +2206,12 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
     #: Only enable if those functions are free of side effects.
     prefetch_processed_match_keys = False
 
+    #: Prefetch ``RelationField`` lookups that use a ``lookup_value_func`` (see
+    #: :meth:`prefetch`). The function then runs twice per record, once ahead
+    #: of the mapping with a :class:`LookupContext`. Only enable if it is free
+    #: of side effects.
+    prefetch_processed_lookups = False
+
     #: ``(target_type, condition, trl_type)`` of the last :meth:`get_target_bo`
     #: call; lets :meth:`resolve_target` register a new target in the cache.
     _last_target_lookup = None
@@ -2107,48 +2305,150 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
     def prefetch(self, tr, chunk):
         # type: (ApiTransaction, list) -> None
         """
-        Loads the target BOs of all records in ``chunk`` with ``in()`` queries
-        (one per target type/key attribute/TRL and 500 values) into the lookup
-        cache, so that :meth:`get_target_bo` needs no ``find`` for them.
+        Loads the objects the records of ``chunk`` will look up, before they
+        are processed, so that their lookups are answered from the lookup cache
+        instead of one ``find`` each. Two stages, each with ``in()`` queries of
+        up to 500 values:
 
-        The match key is computed from the raw record (``get_source_bo``), not
-        from the result of :meth:`prepare_source_record`. If that hook changes
-        the key, the lookup simply falls back to ``find``.
+        1. **Targets:** the match key values of all records; one query per
+           target type, key attribute and TRL.
+        2. **Related objects:** the lookup values of every ``RelationField``
+           that looks up by ``target_lookup_field`` (see
+           :meth:`RelationField.can_prefetch`); one query per BO type,
+           attribute and TRL. For reference data such as types or classes
+           this is one query per chunk and field instead of one ``find`` per
+           distinct value.
 
-        Match keys with a ``processor_func`` are only prefetched if
-        :attr:`prefetch_processed_match_keys` is ``True``, because the function
-        then runs twice per record (here and in :meth:`get_target_bo`) and
-        must be free of side effects.
+        Prefetching never changes which object a lookup finds. Results are
+        stored under the exact condition the lookup uses later (see
+        :meth:`LookupCache.prefetch_equal` for what is left to ``find``). A
+        value computed here that differs from the one computed while mapping
+        is simply not used; that lookup falls back to ``find``. The same holds
+        for values of records that :meth:`prepare_source_record` changes,
+        because the prefetch reads the raw record (:meth:`get_source_bo`).
+
+        Each record is prefetched for the processor the rules select for it
+        (:meth:`_get_processor_class`), so a factory with rules prefetches
+        the targets and relations of every processor and target type in the
+        chunk. The rule matchers therefore always run here once more per
+        record and must be free of side effects. A matcher that decides
+        differently here than in :meth:`select_processor` (e.g. because
+        :meth:`prepare_source_record` changes the record) only costs a
+        ``find``.
+
+        Other user functions run here a second time per record only if the
+        factory opts in:
+
+        * a match key's ``processor_func`` with
+          :attr:`prefetch_processed_match_keys`;
+        * a ``RelationField``'s ``lookup_value_func`` with
+          :attr:`prefetch_processed_lookups`. It gets a
+          :class:`LookupContext` whose ``target`` is the target found in
+          stage 1, or ``None`` for a new target. If it raises, that lookup is
+          left to ``find``.
         """
         cache = self.lookup_cache
         if cache is None:
             return
+        records = self._prefetch_targets(tr, chunk, cache)
+        self._prefetch_related(tr, records, cache)
+
+    def _prefetch_targets(self, tr, chunk, cache):
+        # type: (ApiTransaction, list, LookupCache) -> list
+        """
+        Stage 1 of :meth:`prefetch`. Returns ``(source_record,
+        processor_class, target_bo)`` for every record that has a processor;
+        ``target_bo`` is the prefetched target, or ``None`` if it does not
+        exist yet or was not prefetched.
+        """
+        records = []
         groups = {}
         for record in chunk:
             try:
                 source_record = self.get_source_bo(tr, record)
                 processor_class = self._get_processor_class(tr, source_record, log=False)
-                if not processor_class:
-                    continue
-                match_key_field, source_key, target_key, target_type = self._get_match_spec(processor_class)
-                if (match_key_field and match_key_field.processor_func
-                        and not self.prefetch_processed_match_keys):
-                    continue
-                key_value = self._get_match_key_value(tr, source_record, match_key_field, source_key, target_key)
             except Exception as e:
                 # The record will fail (or succeed) again in process_row(); not our business here.
                 log_("Prefetch skipped record: %s" % e, LOG_FINER, record)
                 continue
-            if not key_value:
+            if not processor_class:
                 continue
-            trl_type = processor_class.meta.trl_type
-            group_key = (target_type.getName(), target_key, trl_type)
-            if group_key not in groups:
-                groups[group_key] = (target_type, [])
-            groups[group_key][1].append(key_value)
+            try:
+                target_lookup = self._get_prefetch_target_lookup(tr, source_record, processor_class)
+            except Exception as e:
+                log_("Prefetch skipped target of record: %s" % e, LOG_FINER, record)
+                target_lookup = None
+            records.append((source_record, processor_class, target_lookup))
+            if target_lookup is not None:
+                target_type, condition, trl_type, target_key, key_value = target_lookup
+                group_key = (target_type.getName(), target_key, trl_type)
+                if group_key not in groups:
+                    groups[group_key] = (target_type, [])
+                groups[group_key][1].append(key_value)
 
         for (_name, target_key, trl_type), (target_type, values) in groups.items():
             cache.prefetch_equal(tr, target_type, target_key, values, trl_type, self._match_condition)
+
+        result = []
+        for source_record, processor_class, target_lookup in records:
+            target_bo = None
+            if target_lookup is not None:
+                target_type, condition, trl_type, _key, _value = target_lookup
+                entry = cache.peek(target_type, condition, trl_type)
+                if entry is not None and not entry[1]:
+                    target_bo = entry[0]
+            result.append((source_record, processor_class, target_bo))
+        return result
+
+    def _get_prefetch_target_lookup(self, tr, source_record, processor_class):
+        # type: (ApiTransaction, ApiBObject, type) -> tuple
+        """
+        ``(target_type, condition, trl_type, target_key, key_value)`` of the
+        target lookup of a record, or ``None`` if it is not prefetched (empty
+        key, or a match key ``processor_func`` without
+        :attr:`prefetch_processed_match_keys`).
+        """
+        match_key_field, source_key, target_key, target_type = self._get_match_spec(processor_class)
+        if (match_key_field and match_key_field.processor_func
+                and not self.prefetch_processed_match_keys):
+            return None
+        key_value = self._get_match_key_value(tr, source_record, match_key_field, source_key, target_key)
+        if not key_value:
+            return None
+        trl_type = processor_class.meta.trl_type
+        return target_type, self._match_condition(target_key, key_value), trl_type, target_key, key_value
+
+    def _prefetch_related(self, tr, records, cache):
+        # type: (ApiTransaction, list, LookupCache) -> None
+        """
+        Stage 2 of :meth:`prefetch`: computes the lookup values of the
+        prefetchable ``RelationField``s for ``records`` (as returned by
+        :meth:`_prefetch_targets`) and loads the related objects.
+        """
+        groups = {}
+        for source_record, processor_class, target_bo in records:
+            trl_type = processor_class.meta.trl_type
+            for field in getattr(processor_class.meta, "fields", ()):
+                if not isinstance(field, RelationField) or not field.can_prefetch(self.prefetch_processed_lookups):
+                    continue
+                context = LookupContext(tr, source_record, field.source_field, field.target_field,
+                                        target=target_bo, lookup_cache=cache)
+                try:
+                    value = field.get_target_lookup_value(context, field.get_lookup_value(context))
+                except Exception as e:
+                    # The lookup is done (and fails or succeeds) again while mapping.
+                    log_("Prefetch skipped lookup for '%s': %s" % (field.target_field, e), LOG_FINER, source_record)
+                    continue
+                if value is undefined or not value:
+                    continue
+                group_key = (field.target_type.getName(), field.target_lookup_field, trl_type)
+                if group_key not in groups:
+                    groups[group_key] = (field.target_type, [])
+                groups[group_key][1].append(value)
+
+        for (_name, attr_name, trl_type), (bo_type, values) in groups.items():
+            # equals_condition: the condition RelationField.get_processed_value looks up with.
+            cache.prefetch_equal(tr, bo_type, attr_name, values, trl_type, equals_condition)
 
     def _get_match_key_value(self, tr, row_bo, match_key_field, source_key, target_key):
         """Reads the match key value from the record, applying the match key's processor_func."""
@@ -2156,30 +2456,8 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
 
         # Apply field processing if the match_key field has a processor_func
         if match_key_field and match_key_field.processor_func:
-            # Create a minimal context for the field's get_processed_value method
-            class MinimalContext:
-                def __init__(self, transaction, source, source_field, target_field):
-                    self.transaction = transaction
-                    self.source = source
-                    self.source_field_name = source_field
-                    self.target_field_name = target_field
-                    self.is_create = False  # This is for lookup, not creation
-                    self.is_update = False
-
-                def get_source(self):
-                    return self.source
-
-                def get_target(self):
-                    return None  # No target yet during lookup
-
-                def get_transaction(self):
-                    return self.transaction
-
-                def add_touched_object(self, bo):
-                    pass  # Not needed during lookup
-
-            context = MinimalContext(tr, row_bo, source_key, target_key)
-            context.lookup_cache = self.lookup_cache
+            # No target yet: the function gets a LookupContext with target None.
+            context = LookupContext(tr, row_bo, source_key, target_key, lookup_cache=self.lookup_cache)
             # Use the field's get_processed_value method instead of calling processor_func directly
             key_value = match_key_field.get_processed_value(context)
         return key_value
