@@ -151,6 +151,19 @@ class AdvancedSystemProcessor(MappingProcessor):
         current_desc = self.target.getBOField("description").getValue()
         self.target.getBOField("description").setValue(current_desc + " [Processed by framework]")
 ```
+## Known issues
+* **Target type defined only on the factory.** If a `MappingProcessorFactory`
+  gets `target_bo_name` and its processor has no `Meta.target_bo_name`, the
+  processor's `generate_key()` returns `None` and new targets are created with
+  `createBO(tr, None)`. Whether Jython treats that as `false` or raises is not
+  verified. Workaround: define `target_bo_name` in the processor's `Meta`.
+
+  Not fixed on purpose: defining target information on the factory
+  (`target_bo_name`, `source_key`, `target_key`) is to be deprecated; it belongs
+  in the processors. `RelationProcessorFactoryBase` needs the same rework (its
+  BO names and key attributes are defined on the factory), otherwise rules that
+  select different processors cannot work properly.
+
 ## Run unit tests
 In the root directory run:
 ```console
