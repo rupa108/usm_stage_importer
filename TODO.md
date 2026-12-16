@@ -15,6 +15,7 @@ Open bugs, known errors and planned changes of the framework. User-facing behavi
 
 ## Known errors
 
+* **The default `Reconciler` deactivates nothing.** `Reconciler.deactivate_record` sets `validto` to `yesterday()`, which is a stub (`# TBD`) and returns `None`. Which date type `validto` needs in USM is not verified. `docs/reconciliation.md` and `examples/example_reconciliation.py` describe the intended behaviour. Subclasses that override `deactivate_record` are not affected.
 * **`generate_key()` is `None` when the target type is only defined on the factory.** A processor without `Meta.target_bo_name` in a factory with `target_bo_name` creates new targets with `createBO(tr, None)`. Whether Jython treats `None` as `false` or raises is not verified. Not fixed on purpose (see "Target information only in processors"); marked `# KNOWN ERROR` in `MappingProcessorFactory.resolve_target`.
 * **A new target is not removed when the record fails with an exception other than `ValidationError`** (e.g. an error in `pre_process()`/`post_process()`). `MappingProcessorFactory.run_processor` removes it only on `ValidationError`; the half-mapped target is committed.
 * **Prefetch ignores `prepare_source_record`.** `_prefetch_targets` reads the match key and evaluates the rules on the raw repository record. If the hook changes the key or the processor selection, the record falls back to a single `find` (correct, but slow).

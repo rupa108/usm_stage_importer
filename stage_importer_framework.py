@@ -2756,7 +2756,7 @@ class Reconciler(AbstractReconciler):
             log_("--- Reconciliation Finished ---", LOG_INFO)
 
     def deactivate_record(self, tr, bo):
-        """Deactivates the given record by setting its status to 'INACTIVE'."""
+        """Deactivates the given record by setting ``validto`` to yesterday."""
         bo.getBOField("validto").setValue(yesterday())
 
 # ==============================================================================

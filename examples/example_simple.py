@@ -59,7 +59,7 @@ if __name__ == "__main__":
             active_condition="status == 'ACTIVE'"
         )
 
-        reconciler = Reconciler(baseline=baseline)
+        reconciler = Reconciler(reconciliation_baseline=baseline)
 
         orchestrator = ImportOrchestrator(
             factories=[factory],

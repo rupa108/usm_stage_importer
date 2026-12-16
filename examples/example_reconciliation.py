@@ -3,14 +3,14 @@
 
 This script showcases several ways to configure and use the reconciliation
 feature of the import framework:
-    1.  Standard reconciliation (deactivating by setting status).
-    2.  Custom reconciliation (e.g., setting a 'validto' date).
+    1.  Standard reconciliation (the default Reconciler sets 'validto' to
+        yesterday).
+    2.  Custom reconciliation (deactivating by setting the status).
     3.  Running an import without any reconciliation.
     4.  Reconciling multiple BO types in a single run.
 """
 
 import traceback
-from datetime import datetime
 
 # Framework components
 from stage_importer_framework import (
@@ -50,18 +50,15 @@ class ComponentProcessor(MappingProcessor):
 # 2. CONCRETE RECONCILERS
 # ==============================================================================
 
-class ComponentReconciler(Reconciler):
-    """Deactivates records by setting their status to 'INACTIVE'."""
+class StatusReconciler(Reconciler):
+    """Deactivates records by setting their status to 'INACTIVE'.
+
+    The baseline must select by the status (``status == 'ACTIVE'``), so that
+    a deactivated record is not in the baseline of the next run.
+    """
     def deactivate_record(self, transaction, record_to_deactivate):
         record_to_deactivate.getBOField("status").setValue("INACTIVE")
-        log_("Standard reconciliation: Deactivated '%s'" % record_to_deactivate.getBOField("name").getValue(), VM.LOG_INFO, record_to_deactivate)
-
-class SystemReconciler(Reconciler):
-    """Deactivates records by setting the 'validto' field to yesterday."""
-    def deactivate_record(self, transaction, record_to_deactivate):
-        yesterday_date = datetime.now() # In a real scenario, get yesterday's date
-        record_to_deactivate.getBOField("validto").setValue(yesterday_date)
-        log_("Custom reconciliation: Set 'validto' for '%s'" % record_to_deactivate.getBOField("name").getValue(), VM.LOG_INFO, record_to_deactivate)
+        log_("Custom reconciliation: Deactivated '%s'" % record_to_deactivate.getBOField("name").getValue(), VM.LOG_INFO, record_to_deactivate)
 
 # ==============================================================================
 # 3. MAIN EXECUTION BLOCK
@@ -77,9 +74,10 @@ if __name__ == "__main__":
             repository=StagingRepository("StagingSystem"),
             default_processor_class=SystemProcessor,
         )
-        system_baseline = ReconciliationBaseline("System", "xSourcePk", "status == 'ACTIVE'")
-        system_reconciler = SystemReconciler(system_baseline)
-        
+        # The default Reconciler sets 'validto' to yesterday.
+        system_baseline = ReconciliationBaseline("System", "status == 'ACTIVE'")
+        system_reconciler = Reconciler(system_baseline)
+
         orchestrator1 = ImportOrchestrator(
             factories=[system_factory],
             reconcilers=[system_reconciler]
@@ -92,8 +90,8 @@ if __name__ == "__main__":
             repository=StagingRepository("StagingComponent"),
             default_processor_class=ComponentProcessor,
         )
-        component_baseline = ReconciliationBaseline("Component", "xSourcePk", "validto IS NULL")
-        component_reconciler = ComponentReconciler(component_baseline)
+        component_baseline = ReconciliationBaseline("Component", "status == 'ACTIVE'")
+        component_reconciler = StatusReconciler(component_baseline)
 
         orchestrator2 = ImportOrchestrator(
             factories=[component_factory],

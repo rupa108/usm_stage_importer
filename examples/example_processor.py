@@ -8,6 +8,7 @@ including:
     2.  Using a `processor_func` to transform data in a `PlainField`.
     3.  Using `on_not_found_create` with all `ValueSource` types in a
         `RelationField` to implement find-or-create logic for related objects.
+    4.  Rules that select a specialized processor (a subclass) per record.
 """
 
 import traceback
@@ -47,11 +48,12 @@ def format_serial_number(context, value):
         return "SN-%s" % value.upper()
     return None
 
-def get_location_name(context):
+def get_location_name(context, _value):
     """A custom function for FromAnywhere to derive a location name.
 
     Args:
         context (ProcessingContext): The context object.
+        _value: Always None; FromAnywhere calls the function as func(context, None).
 
     Returns:
         str: A derived location name based on the site code.
@@ -88,7 +90,10 @@ class AdvancedSystemProcessor(MappingProcessor):
         source_field="LOCATION_ID",
         target_bo_name="Location",
         target_lookup_field="locationId",
+        # The lookup attribute must be set as well, or the next lookup does not
+        # find the new object and creates it again.
         on_not_found_create={
+            'locationId': FromSource("LOCATION_ID"),
             'name': FromAnywhere(get_location_name),
             'siteCode': FromSource("SITE_CODE"),
             'isDefault': Static(True)
@@ -99,10 +104,10 @@ class AdvancedSystemProcessor(MappingProcessor):
         target_bo_name = "System"
 
     def pre_process(self):
-        """Sets a default description before other mappings are applied."""
+        """Sets the description, with a default, before the fields are mapped."""
         log_("Executing pre_process for: %s" % self.source.getBOField("NAME").getValue(), VM.LOG_INFO, self.source)
-        if not self.source.getBOField("DESCRIPTION").getValue():
-            self.target.getBOField("description").setValue("No description provided.")
+        description = self.source.getBOField("DESCRIPTION").getValue() or "No description provided."
+        self.target.getBOField("description").setValue(description)
 
     def post_process(self):
         """Appends a note to the description after all mappings are applied."""
@@ -111,24 +116,47 @@ class AdvancedSystemProcessor(MappingProcessor):
         self.target.getBOField("description").setValue(current_desc + " [Processed by framework]")
 
 # ==============================================================================
-# 3. MAIN EXECUTION BLOCK
+# 3. SPECIALIZED PROCESSORS SELECTED BY RULES
 # ==============================================================================
 
-def match_zdv(source_record):
-    """A custom matching function for ZdV records."""
-    return source_record.getBOField("APP_TYPE").getValue() == "ZDV"
+class VirtualSystemProcessor(AdvancedSystemProcessor):
+    """Virtual systems go to their own target type.
 
-def match_bms(source_record):
-    """A custom matching function for BMS records."""
-    return source_record.getBOField("APP_TYPE").getValue() == "BMS"
+    A subclass with its own `class Meta` does not inherit the parent's Meta
+    options, so `target_bo_name` is defined here. The inherited fields are
+    mapped as well, followed by the new one.
+    """
+    hypervisor = PlainField(source_field="HYPERVISOR")
+
+    class Meta:
+        target_bo_name = "VirtualSystem"
+
+
+class PhysicalSystemProcessor(AdvancedSystemProcessor):
+    """Physical systems: same target type as the parent (no own Meta), one more field."""
+    rack = PlainField(source_field="RACK")
+
+
+def match_virtual(source_record):
+    """Selects VirtualSystemProcessor for virtual systems."""
+    return source_record.getBOField("SYSTEM_TYPE").getValue() == "VIRTUAL"
+
+def match_physical(source_record):
+    """Selects PhysicalSystemProcessor for physical systems."""
+    return source_record.getBOField("SYSTEM_TYPE").getValue() == "PHYSICAL"
+
+# ==============================================================================
+# 4. MAIN EXECUTION BLOCK
+# ==============================================================================
 
 
 if __name__ == "__main__":
     try:
         factory = MappingProcessorFactory(
             repository=StagingRepository("StagingAdvancedSystems"),
+            # Records of any other SYSTEM_TYPE use the default processor.
             default_processor_class=AdvancedSystemProcessor,
-            rules=((match_zdv, ZdVProcessor), (match_bms, BMSProcessor))
+            rules=((match_virtual, VirtualSystemProcessor), (match_physical, PhysicalSystemProcessor))
         )
 
         orchestrator = ImportOrchestrator(factories=[factory])
