@@ -83,6 +83,7 @@ What happens per staging record: the factory searches a `Server` with `serialNo 
 | [docs/import_orchestrator.md](docs/import_orchestrator.md) | Running an import, commits, repositories, logging |
 | [docs/reconciliation.md](docs/reconciliation.md) | Deactivating objects that are no longer delivered |
 | [docs/performance.md](docs/performance.md) | Chunk mode, prefetching, lookup statistics |
+| [docs/comparison_with_boa.md](docs/comparison_with_boa.md) | The same import with BOA and with the framework |
 
 ## Examples
 
@@ -95,6 +96,7 @@ What happens per staging record: the factory searches a `Server` with `serialNo 
 | [examples/example_factory_hooks.py](examples/example_factory_hooks.py) | factory hooks |
 | [examples/example_relation.py](examples/example_relation.py) | relationship import |
 | [examples/example_reconciliation.py](examples/example_reconciliation.py) | reconciliation variants |
+| [examples/comparison/](examples/comparison/) | one server import twice: `import_with_boa.py` and `import_with_framework.py` |
 
 ## Installation
 
