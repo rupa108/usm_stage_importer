@@ -70,8 +70,9 @@ def main():
     )
     
     # Create the factory
-    # Note: We don't need to specify source_key and target_key
-    # because they're defined via match_key in the processor
+    # The target type comes from the processor's Meta and the key from its
+    # match_key field; the factory needs neither (its arguments target_bo_name,
+    # source_key and target_key are deprecated).
     factory = MappingProcessorFactory(
         repository=repo,
         default_processor_class=ExampleMatchKeyProcessor

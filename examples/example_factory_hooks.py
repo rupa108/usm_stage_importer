@@ -66,10 +66,14 @@ class SiteResolver(object):
 
 class SystemProcessor(MappingProcessor):
     """Maps a system and uses the injected `site_resolver` in post_process."""
-    __processing_order__ = ('systemname', 'serialnumber')
+    __processing_order__ = ('serialNumber', 'systemname')
 
+    # The match key. prepare_source_record() normalizes SERIAL before it is read.
+    serialNumber = PlainField(source_field="SERIAL", match_key=True)
     systemname = PlainField(source_field="NAME")
-    serialnumber = PlainField(source_field="SERIAL")
+
+    class Meta:
+        target_bo_name = "System"
 
     def post_process(self):
         # `self.site_resolver` is injected by the factory's build_processor hook.
@@ -139,9 +143,6 @@ if __name__ == "__main__":
         factory = HookedSystemFactory(
             repository=StagingRepository("StagingSystems"),
             default_processor_class=SystemProcessor,
-            target_bo_name="System",
-            source_key="SERIAL",
-            target_key="serialNumber",
         )
 
         orchestrator = ImportOrchestrator(factories=[factory])

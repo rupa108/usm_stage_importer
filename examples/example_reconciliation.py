@@ -30,13 +30,21 @@ from stage_importer_framework import (
 
 class SystemProcessor(MappingProcessor):
     """A simple processor for Systems."""
+    xSourcePk = PlainField(source_field="PK", match_key=True)
     systemname = PlainField(source_field="CI_NR")
     name = PlainField(source_field="NAME")
 
+    class Meta:
+        target_bo_name = "System"
+
 class ComponentProcessor(MappingProcessor):
     """A simple processor for Components."""
+    xSourcePk = PlainField(source_field="PK", match_key=True)
     ident = PlainField(source_field="CI_NR")
     name = PlainField(source_field="NAME")
+
+    class Meta:
+        target_bo_name = "Component"
 
 # ==============================================================================
 # 2. CONCRETE RECONCILERS
@@ -68,9 +76,6 @@ if __name__ == "__main__":
         system_factory = MappingProcessorFactory(
             repository=StagingRepository("StagingSystem"),
             default_processor_class=SystemProcessor,
-            target_bo_name="System",
-            source_key="PK",
-            target_key="xSourcePk"
         )
         system_baseline = ReconciliationBaseline("System", "xSourcePk", "status == 'ACTIVE'")
         system_reconciler = SystemReconciler(system_baseline)
@@ -86,9 +91,6 @@ if __name__ == "__main__":
         component_factory = MappingProcessorFactory(
             repository=StagingRepository("StagingComponent"),
             default_processor_class=ComponentProcessor,
-            target_bo_name="Component",
-            source_key="PK",
-            target_key="xSourcePk"
         )
         component_baseline = ReconciliationBaseline("Component", "xSourcePk", "validto IS NULL")
         component_reconciler = ComponentReconciler(component_baseline)

@@ -2268,9 +2268,9 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
     Arguments:
         repository (AbstractRepository): An object that provides the records to be processed.
         default_processor_class (AbstractProcessor): The default processor class to use for processing source records.
-        target_bo_name (str): The name of the target business object type.
-        source_key (str): The key field on the source business object to match against the target.
-        target_key (str): The key field on the target business object to match against the source.
+        target_bo_name (str): Deprecated: define ``Meta.target_bo_name`` in the processor.
+        source_key (str): Deprecated: mark the key field of the processor with ``match_key=True``.
+        target_key (str): Deprecated: mark the key field of the processor with ``match_key=True``.
         rules (list of tuples): A list of tuples where each tuple contains a matcher function and
             a processor class. The matcher function should take a staging record and return True if it matches
             the rule. The processor class should be a subclass of AbstractProcessor that will handle the matched
@@ -2330,13 +2330,37 @@ class MappingProcessorFactory(_RulesMixin, AbstractFactory):
         for cls in processor_classes:
             rules_target_type = cls.meta.target_type
             assert rules_target_type or self.target_type, \
-                "No target_bo_name on processor class %s. target_bo_name argument must be provided!" % cls.__name__
+                "No target_bo_name in Meta of processor class %s." % cls.__name__
             field = cls.get_match_key()
             if not field:
-                assert self.source_key, \
-                    "No match_key in processor class %s. source_key argument must be provided!" % cls.__name__
-                assert self.target_key, \
-                    "No match_key in processor class %s. target_key argument must be provided!" % cls.__name__
+                assert self.source_key and self.target_key, \
+                    "No field with match_key=True in processor class %s." % cls.__name__
+
+        self._warn_deprecated_mapping(processor_classes, target_bo_name, source_key, target_key)
+
+    def _warn_deprecated_mapping(self, processor_classes, target_bo_name, source_key, target_key):
+        """
+        Logs a warning for the deprecated target configuration on the factory:
+        the arguments ``target_bo_name``, ``source_key`` and ``target_key``,
+        and processors without ``Meta.target_bo_name`` or without a match key,
+        which take the target type or key from the factory (or the target type
+        from the default processor).
+        """
+        args = [name for name, value in (("target_bo_name", target_bo_name), ("source_key", source_key),
+                                         ("target_key", target_key)) if value]
+        if args:
+            log_("%s: the arguments %s are deprecated. Define Meta.target_bo_name in the processor "
+                 "and mark its key field with match_key=True." % (type(self).__name__, ", ".join(args)), LOG_WARN)
+        for cls in sorted(set(processor_classes), key=lambda c: c.__name__):
+            missing = []
+            if not cls.meta.target_type:
+                missing.append("Meta.target_bo_name")
+            if not cls.get_match_key():
+                missing.append("match key")
+            if missing:
+                log_("%s: processor %s has no %s and takes it from the factory. This is deprecated: define "
+                     "Meta.target_bo_name and a field with match_key=True in the processor."
+                     % (type(self).__name__, cls.__name__, " and no ".join(missing)), LOG_WARN)
 
     def get_source_bo(self, tr, row_bo):
         return row_bo

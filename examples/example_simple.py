@@ -27,12 +27,17 @@ from stage_importer_framework import (
 
 class SystemProcessor(MappingProcessor):
     """A simple processor for mapping staging data to the System BOType."""
-    __processing_order__ = ('systemname', 'name', 'description', 'status')
-    
+    __processing_order__ = ('xSourcePk', 'systemname', 'name', 'description', 'status')
+
+    # The match key: the target is searched by it, and it is written to new targets.
+    xSourcePk = PlainField(source_field="PK", match_key=True)
     systemname = PlainField(source_field="CI_NR")
     name = PlainField(source_field="NAME")
     description = PlainField(source_field="DESCRIPTION")
     status = StaticField(value="ACTIVE")
+
+    class Meta:
+        target_bo_name = "System"
 
 # ==============================================================================
 # 2. MAIN EXECUTION BLOCK
@@ -47,9 +52,6 @@ if __name__ == "__main__":
         factory = MappingProcessorFactory(
             repository=StagingRepository("StagingSystem"),
             default_processor_class=SystemProcessor,
-            target_bo_name="System",
-            source_key="PK",
-            target_key="xSourcePk"
         )
 
         baseline = ReconciliationBaseline(

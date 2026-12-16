@@ -79,8 +79,9 @@ class AdvancedSystemProcessor(MappingProcessor):
             `on_not_found_create` to create the related object if it does not
             already exist.
     """
-    __processing_order__ = ('systemname', 'serialnumber', 'location')
+    __processing_order__ = ('xForeignId', 'systemname', 'serialnumber', 'location')
 
+    xForeignId = PlainField(source_field="PK", match_key=True)
     systemname = PlainField(source_field="NAME")
     serialnumber = PlainField(source_field="SERIAL", processor_func=format_serial_number)
     location = RelationField(
@@ -93,6 +94,9 @@ class AdvancedSystemProcessor(MappingProcessor):
             'isDefault': Static(True)
         }
     )
+
+    class Meta:
+        target_bo_name = "System"
 
     def pre_process(self):
         """Sets a default description before other mappings are applied."""
@@ -124,9 +128,6 @@ if __name__ == "__main__":
         factory = MappingProcessorFactory(
             repository=StagingRepository("StagingAdvancedSystems"),
             default_processor_class=AdvancedSystemProcessor,
-            target_bo_name="System",
-            source_key="PK",
-            target_key="xForeignId",
             rules=((match_zdv, ZdVProcessor), (match_bms, BMSProcessor))
         )
 

@@ -281,6 +281,73 @@ class TestMappingProcessorFactoryHooks(unittest.TestCase):
 
         factory.on_target_found.assert_called_once_with(transaction, mock_target_bo, mock_record)
 
+
+class TestDeprecatedFactoryMapping(unittest.TestCase):
+    """Target type and key on the factory instead of the processor's Meta are deprecated."""
+
+    def setUp(self):
+        test_support.reset_environment(VM)
+
+    def tearDown(self):
+        VM.reset()
+
+    def _warnings(self):
+        return [m for _d, m, _l in VM.log_messages if "deprecated" in m]
+
+    def _factory(self, **kwargs):
+        return MappingProcessorFactory(repository=StagingRepository(staging_bo_name="ExampleStagingBO"), **kwargs)
+
+    def test_processor_with_meta_and_match_key_logs_no_warning(self):
+        self._factory(default_processor_class=ExampleProcessor)
+        self.assertEqual(self._warnings(), [])
+
+    def test_factory_arguments_log_a_warning(self):
+        class UntypedProcessor(MappingProcessor):
+            name = PlainField("NAME")
+
+        self._factory(default_processor_class=UntypedProcessor,
+                      target_bo_name="ExampleBO", source_key="ID", target_key="pk")
+        warnings = self._warnings()
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("target_bo_name, source_key, target_key are deprecated", warnings[0])
+        self.assertIn("processor UntypedProcessor has no Meta.target_bo_name and no match key", warnings[1])
+
+    def test_unused_factory_arguments_log_a_warning(self):
+        self._factory(default_processor_class=ExampleProcessor, target_bo_name="ExampleBO")
+        warnings = self._warnings()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("target_bo_name are deprecated", warnings[0])
+
+    def test_rule_processor_taking_the_target_type_of_the_default_processor_logs_a_warning(self):
+        class NoMetaProcessor(MappingProcessor):
+            pk = PlainField("ID", match_key=True)
+
+        self._factory(default_processor_class=ExampleProcessor, rules=[(lambda r: True, NoMetaProcessor)])
+        warnings = self._warnings()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("processor NoMetaProcessor has no Meta.target_bo_name and takes", warnings[0])
+
+    def test_processor_without_match_key_logs_a_warning(self):
+        class NoKeyProcessor(MappingProcessor):
+            name = PlainField("NAME")
+
+            class Meta:
+                target_bo_name = "ExampleBO"
+
+        self._factory(default_processor_class=NoKeyProcessor, source_key="ID", target_key="pk")
+        warnings = self._warnings()
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("processor NoKeyProcessor has no match key and takes", warnings[1])
+
+    def test_processor_used_twice_is_reported_once(self):
+        class NoMetaProcessor(MappingProcessor):
+            pk = PlainField("ID", match_key=True)
+
+        self._factory(default_processor_class=NoMetaProcessor, target_bo_name="ExampleBO",
+                      rules=[(lambda r: True, NoMetaProcessor)])
+        self.assertEqual(len([m for m in self._warnings() if "NoMetaProcessor" in m]), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
         

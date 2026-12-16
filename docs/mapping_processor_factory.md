@@ -17,7 +17,7 @@ Factories are run by the `ImportOrchestrator` (see [import_orchestrator.md](impo
 * **`repository`** (*AbstractRepository*): Provides the staging records, usually a `StagingRepository`.
 * **`default_processor_class`** (*MappingProcessor subclass*): The processor for every record no rule matches.
 * **`rules`** (*list of tuples*): `(matcher, processor_class)` tuples, see section 3.
-* **`target_bo_name`**, **`source_key`**, **`target_key`** (*str*): Deprecated. Define the target type in the processor's `Meta` and the key with `match_key=True` instead.
+* **`target_bo_name`**, **`source_key`**, **`target_key`** (*str*): Deprecated, see below.
 
 Either `default_processor_class` or `rules` must be given.
 
@@ -28,6 +28,42 @@ factory = MappingProcessorFactory(
     default_processor_class=ServerProcessor,
 )
 ```
+
+### Deprecated: Target Type and Key on the Factory
+
+Every processor defines its target type in `Meta.target_bo_name` and its key with `match_key=True`. The factory arguments `target_bo_name`, `source_key` and `target_key` still work, but the factory logs a warning when it is created
+
+* for each of these arguments that is given, and
+* for each processor without `Meta.target_bo_name` or without a match key. Such a processor takes the target type and key from the factory; a processor selected by a rule also takes the target type of the `default_processor_class`.
+
+Migration:
+
+```python
+# deprecated
+class ServerProcessor(MappingProcessor):
+    name = PlainField(source_field="NAME")
+
+factory = MappingProcessorFactory(
+    repository=StagingRepository("XStageServer"),
+    default_processor_class=ServerProcessor,
+    target_bo_name="Server", source_key="PK", target_key="xSourcePk",
+)
+
+# instead
+class ServerProcessor(MappingProcessor):
+    xSourcePk = PlainField(source_field="PK", match_key=True)
+    name = PlainField(source_field="NAME")
+
+    class Meta:
+        target_bo_name = "Server"
+
+factory = MappingProcessorFactory(
+    repository=StagingRepository("XStageServer"),
+    default_processor_class=ServerProcessor,
+)
+```
+
+> **Note:** With `source_key`/`target_key` the key attribute is only searched, not written: a new target gets no key unless a field maps it, and is created again in the next run. A match key field writes the key like any other field.
 
 ## 2. Finding the Target
 
