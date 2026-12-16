@@ -3,9 +3,11 @@
 
 This script showcases several ways to configure and use the reconciliation
 feature of the import framework:
-    1.  Standard reconciliation (the default Reconciler sets 'validto' to
-        yesterday).
-    2.  Custom reconciliation (deactivating by setting the status).
+    1.  Deactivating by setting the status.
+    2.  Closing records and remembering their previous status.
+
+How a record is deactivated depends on the project, so every reconciler
+overrides deactivate_record().
     3.  Running an import without any reconciliation.
     4.  Reconciling multiple BO types in a single run.
 """
@@ -58,7 +60,19 @@ class StatusReconciler(Reconciler):
     """
     def deactivate_record(self, transaction, record_to_deactivate):
         record_to_deactivate.getBOField("status").setValue("INACTIVE")
-        log_("Custom reconciliation: Deactivated '%s'" % record_to_deactivate.getBOField("name").getValue(), VM.LOG_INFO, record_to_deactivate)
+        log_("Deactivated '%s'" % record_to_deactivate.getBOField("name").getValue(), VM.LOG_INFO, record_to_deactivate)
+
+class ClosingReconciler(Reconciler):
+    """Closes records and remembers the status they had before.
+
+    The baseline selects 'ACTIVE' records, a closed record is not in the
+    baseline of the next run.
+    """
+    def deactivate_record(self, transaction, record_to_deactivate):
+        status = record_to_deactivate.getBOField("status")
+        record_to_deactivate.getBOField("statusBeforeClose").setValue(status.getValue())
+        status.setValue("CLOSED")
+        log_("Closed '%s'" % record_to_deactivate.getBOField("name").getValue(), VM.LOG_INFO, record_to_deactivate)
 
 # ==============================================================================
 # 3. MAIN EXECUTION BLOCK
@@ -69,14 +83,13 @@ if __name__ == "__main__":
     # reconciliation functionality.
     try:
         # --- SCENARIO 1: Standard Reconciliation ---
-        log_("===== SCENARIO 1: STANDARD RECONCILIATION =====", VM.LOG_INFO)
+        log_("===== SCENARIO 1: DEACTIVATE BY STATUS =====", VM.LOG_INFO)
         system_factory = MappingProcessorFactory(
             repository=StagingRepository("StagingSystem"),
             default_processor_class=SystemProcessor,
         )
-        # The default Reconciler sets 'validto' to yesterday.
         system_baseline = ReconciliationBaseline("System", "status == 'ACTIVE'")
-        system_reconciler = Reconciler(system_baseline)
+        system_reconciler = StatusReconciler(system_baseline)
 
         orchestrator1 = ImportOrchestrator(
             factories=[system_factory],
@@ -85,13 +98,13 @@ if __name__ == "__main__":
         orchestrator1.run()
 
         # --- SCENARIO 2: Custom Reconciliation ---
-        log_("===== SCENARIO 2: CUSTOM RECONCILIATION =====", VM.LOG_INFO)
+        log_("===== SCENARIO 2: CLOSE AND REMEMBER THE STATUS =====", VM.LOG_INFO)
         component_factory = MappingProcessorFactory(
             repository=StagingRepository("StagingComponent"),
             default_processor_class=ComponentProcessor,
         )
         component_baseline = ReconciliationBaseline("Component", "status == 'ACTIVE'")
-        component_reconciler = StatusReconciler(component_baseline)
+        component_reconciler = ClosingReconciler(component_baseline)
 
         orchestrator2 = ImportOrchestrator(
             factories=[component_factory],

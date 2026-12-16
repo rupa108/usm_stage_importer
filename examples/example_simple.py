@@ -39,6 +39,12 @@ class SystemProcessor(MappingProcessor):
     class Meta:
         target_bo_name = "System"
 
+
+class SystemReconciler(Reconciler):
+    """Deactivates systems that were not delivered."""
+    def deactivate_record(self, tr, bo):
+        bo.getBOField("status").setValue("INACTIVE")
+
 # ==============================================================================
 # 2. MAIN EXECUTION BLOCK
 # ==============================================================================
@@ -59,7 +65,7 @@ if __name__ == "__main__":
             active_condition="status == 'ACTIVE'"
         )
 
-        reconciler = Reconciler(reconciliation_baseline=baseline)
+        reconciler = SystemReconciler(reconciliation_baseline=baseline)
 
         orchestrator = ImportOrchestrator(
             factories=[factory],

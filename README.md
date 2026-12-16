@@ -54,12 +54,17 @@ class ServerProcessor(MappingProcessor):
         target_bo_name = "Server"
 
 
+class ServerReconciler(Reconciler):
+    def deactivate_record(self, tr, bo):            # how to deactivate is up to the project
+        bo.getBOField("status").setValue("INACTIVE")
+
+
 def main():
     factory = MappingProcessorFactory(
         repository=StagingRepository("XStageServer", "source == 'CMDB'"),
         default_processor_class=ServerProcessor,
     )
-    reconciler = Reconciler(ReconciliationBaseline("Server", "status == 'ACTIVE'"))
+    reconciler = ServerReconciler(ReconciliationBaseline("Server", "status == 'ACTIVE'"))
 
     orchestrator = ImportOrchestrator(
         factories=[factory],
@@ -71,7 +76,7 @@ def main():
 main()
 ```
 
-What happens per staging record: the factory searches a `Server` with `serialNo == SERIAL`; if there is none, it creates one. The processor writes `name`, links the `SystemType` (creating it if needed) and sets `status` on new servers. Every 500 records are committed together. Finally all active servers that were not in the delivery are deactivated.
+What happens per staging record: the factory searches a `Server` with `serialNo == SERIAL`; if there is none, it creates one. The processor writes `name`, links the `SystemType` (creating it if needed) and sets `status` on new servers. Every 500 records are committed together. Finally all active servers that were not in the delivery get the status `INACTIVE`.
 
 ## Documentation
 

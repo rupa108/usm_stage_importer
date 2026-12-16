@@ -38,6 +38,13 @@ class SystemProcessor(MappingProcessor):
     status = StaticField(value="ACTIVE")
 
 
+class StatusReconciler(Reconciler):
+    """Deactivates by status; the baseline selects ``status == 'ACTIVE'``."""
+
+    def deactivate_record(self, tr, bo):
+        bo.getBOField("status").setValue("INACTIVE")
+
+
 # ==============================================================================
 # Test case
 # ==============================================================================
@@ -70,7 +77,7 @@ class StageImporterTestCase(unittest.TestCase):
                 target_bo_name="System",
                 active_condition="status == 'ACTIVE'",
             )
-            reconcilers.append(Reconciler(reconciliation_baseline=baseline))
+            reconcilers.append(StatusReconciler(reconciliation_baseline=baseline))
         return ImportOrchestrator(factories=[factory], reconcilers=reconcilers, tr=self.tr)
 
     # --------------------------------------------------------------------------
@@ -124,11 +131,34 @@ class StageImporterTestCase(unittest.TestCase):
 
         self._build_orchestrator(with_reconciler=True).run()
 
-        # The imported record is created and the obsolete one is swept.
+        # The imported record is created and stays active, the obsolete one is swept.
         keys = dict((s.getBOField("systemname").getValue(), s) for s in self.vm.get_store("System"))
-        self.assertIn("CI-1", keys)
-        # The reconciler deactivates obsolete records by stamping `validto`.
-        self.assertTrue("validto" in obsolete)
+        self.assertEqual(keys["CI-1"].getBOField("status").getValue(), "ACTIVE")
+        self.assertEqual(obsolete.getBOField("status").getValue(), "INACTIVE")
+
+    def test_reconciler_without_deactivate_record_fails_when_created(self):
+        baseline = ReconciliationBaseline(target_bo_name="System")
+        with self.assertRaises(NotImplementedError) as raised:
+            Reconciler(baseline)
+        self.assertIn("Reconciler must override deactivate_record", str(raised.exception))
+
+        class NoOverride(Reconciler):
+            pass
+
+        with self.assertRaises(NotImplementedError):
+            NoOverride(baseline)
+
+    def test_subclass_calling_the_base_deactivate_record_fails(self):
+        class SuperCaller(Reconciler):
+            def deactivate_record(self, tr, bo):
+                super(SuperCaller, self).deactivate_record(tr, bo)
+
+        obsolete = self.vm.getBOType("System").createBO(self.tr)
+        obsolete.getBOField("systemname").setValue("OLD-1")
+        obsolete.getBOField("status").setValue("ACTIVE")
+        reconciler = SuperCaller(ReconciliationBaseline(target_bo_name="System"))
+        with self.assertRaises(NotImplementedError):
+            reconciler.run(self.tr, set())
 
     def test_failed_record_is_counted_and_does_not_abort_run(self):
         # A processor whose mapping raises for a specific row.

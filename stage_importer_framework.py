@@ -158,10 +158,6 @@ class bound_vm(object):
         return False
 
 
-def yesterday():
-    # TBD
-    pass
-
 def set_log_domain(log_domain):
     global __LOG_DOMAIN__
     __LOG_DOMAIN__ = log_domain
@@ -2730,10 +2726,19 @@ class ReconciliationBaseline(AbstractReconciliationBaseline):
 
 class Reconciler(AbstractReconciler):
     """
-    A concrete implementation of a reconciler that deactivates target records
-    that are no longer present in the source data.
+    Deactivates the target records of the baseline that were not touched by
+    the import (mark and sweep).
+
+    How an object is deactivated (``validto``, a status, ...) depends on the
+    project, so a subclass must override :meth:`deactivate_record`. Without
+    the override the constructor raises ``NotImplementedError``, before the
+    import runs.
     """
     def __init__(self, reconciliation_baseline):
+        if type(self).deactivate_record.__func__ is Reconciler.deactivate_record.__func__:
+            raise NotImplementedError(
+                "%s must override deactivate_record(tr, bo): how objects are deactivated "
+                "is project specific." % type(self).__name__)
         super(Reconciler, self).__init__(reconciliation_baseline)
 
     def run(self, tr, active_keys):
@@ -2756,8 +2761,8 @@ class Reconciler(AbstractReconciler):
             log_("--- Reconciliation Finished ---", LOG_INFO)
 
     def deactivate_record(self, tr, bo):
-        """Deactivates the given record by setting ``validto`` to yesterday."""
-        bo.getBOField("validto").setValue(yesterday())
+        """Deactivates ``bo``. Must be overridden, see the class docstring."""
+        raise NotImplementedError("%s must override deactivate_record(tr, bo)." % type(self).__name__)
 
 # ==============================================================================
 # 7. MAIN IMPORT ORCHESTRATOR

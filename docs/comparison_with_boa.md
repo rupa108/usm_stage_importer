@@ -27,7 +27,7 @@ These are the requirements of an ordinary production import, not a constructed e
 
 | | BOA | Framework |
 |---|---|---|
-| Lines of code (without comments and docstrings) | 71 | 44 |
+| Lines of code (without comments and docstrings) | 71 | 47 |
 | Places that need USM knowledge (`PITFALL`) | 7 | 0 |
 | Queries for the servers of 500 records | one `find` per record | one `in()` query |
 | Queries for the system types of 500 records | one `find` per distinct type | one `in()` query |

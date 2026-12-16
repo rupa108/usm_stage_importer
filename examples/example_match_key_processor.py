@@ -58,6 +58,12 @@ class ExampleMatchKeyProcessor(MappingProcessor):
         target_bo_name = "ExampleTarget"
 
 
+class ExampleReconciler(Reconciler):
+    """Deactivates targets that were not delivered."""
+    def deactivate_record(self, tr, bo):
+        bo.getBOField("status").setValue("INACTIVE")
+
+
 def main():
     """
     Main function demonstrating the match_key with processor_func usage.
@@ -83,7 +89,7 @@ def main():
         target_bo_name="ExampleTarget",
         active_condition="status == 'ACTIVE'"
     )
-    reconciler = Reconciler(recon_baseline)
+    reconciler = ExampleReconciler(recon_baseline)
     
     # Create and run the orchestrator
     orchestrator = ImportOrchestrator(

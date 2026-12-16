@@ -161,6 +161,12 @@ class ContractProcessor(MappingProcessor):
         target_bo_name = "Contract"
 
 
+class ContractReconciler(Reconciler):
+    """Deactivates contracts that were not delivered."""
+    def deactivate_record(self, tr, bo):
+        bo.getBOField("status").setValue("INACTIVE")
+
+
 # ==============================================================================
 # 3. MAIN EXECUTION BLOCK
 # ==============================================================================
@@ -184,7 +190,7 @@ def main():
         target_bo_name="Contract",
         active_condition="status == 'ACTIVE'",
     )
-    reconciler = Reconciler(recon_baseline)
+    reconciler = ContractReconciler(recon_baseline)
 
     orchestrator = ImportOrchestrator(
         factories=[factory],

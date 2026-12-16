@@ -12,7 +12,8 @@ def main():
         repository=StagingRepository("XStageServer"),
         default_processor_class=ServerProcessor,
     )
-    reconciler = Reconciler(ReconciliationBaseline("Server", "source == 'SCANNER'"))
+    # ServerReconciler: a Reconciler with deactivate_record(), see reconciliation.md
+    reconciler = ServerReconciler(ReconciliationBaseline("Server", "source == 'SCANNER'"))
 
     orchestrator = ImportOrchestrator(
         factories=[server_factory],

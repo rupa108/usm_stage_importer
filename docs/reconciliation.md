@@ -18,7 +18,7 @@ Reconciliation deactivates target objects that are no longer delivered (mark and
 > **Note:** The baseline decides what may be deactivated. Restrict it to what the delivery really covers. If a source system delivered only part of its data (e.g. some hosts were not scanned), exclude the rest in `active_condition`, otherwise it is deactivated.
 
 ## 3. `Reconciler`
-Deactivates by setting `validto` to yesterday. Override `deactivate_record(tr, bo)` to deactivate differently:
+How an object is deactivated differs from project to project (`validto`, a status, both, ...), so the `Reconciler` does not deactivate by itself: subclass it and override `deactivate_record(tr, bo)`. Creating a `Reconciler` without this override raises `NotImplementedError`, before the import runs.
 
 ```python
 class FindingReconciler(Reconciler):

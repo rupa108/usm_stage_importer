@@ -64,12 +64,18 @@ class ServerFactory(MappingProcessorFactory):
         record.getBOField("importMessage").setValue(unicode(exc)[:255])
 
 
+class ServerReconciler(Reconciler):
+    """Deactivates servers that were not delivered."""
+    def deactivate_record(self, tr, bo):
+        bo.getBOField("status").setValue("INACTIVE")
+
+
 def main():
     factory = ServerFactory(
         repository=StagingRepository("XStageServer", "source == 'CMDB'"),
         default_processor_class=ServerProcessor,
     )
-    reconciler = Reconciler(ReconciliationBaseline("Server", "status == 'ACTIVE'"))
+    reconciler = ServerReconciler(ReconciliationBaseline("Server", "status == 'ACTIVE'"))
     orchestrator = ImportOrchestrator(factories=[factory], reconcilers=[reconciler], tr=transaction)
     orchestrator.run(chunk_size=500)
     log_("Server import: %s, deactivated: %d" % (factory.get_summary(), reconciler.deactivated_count), LOG_INFO)
