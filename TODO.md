@@ -6,8 +6,12 @@ Open bugs, known errors and planned changes of the framework. User-facing behavi
 
 * **Target information only in processors.** Deprecate `target_bo_name`, `source_key` and `target_key` on `MappingProcessorFactory`; the target type belongs in the processor's `Meta`, the key in a `match_key` field. Rework `RelationProcessorFactoryBase` the same way: its BO names and key attributes are factory class attributes today, so rules cannot select processors for different source or target types.
 * **Prefetch collections** (`ApiBOIterator.withResolved`) for `RelationField`s on CollectionLinks: `link_nm` loads the collection of every target with one query per record (measured in a production-like import).
-* **Key blocks for new objects; `updateOnDatabase` for reconciler and status marking** (step 5 of `docs/chunk_processing_plan.md`).
+* **Key blocks for new objects** (`makeKeyReservation`, `getBusinessKeyBlock` with `createBOWithKeyBlock`): after the prefetch it is known how many objects of a chunk are new.
+* **`updateOnDatabase` for reconciler and status marking**: bulk updates directly in the database. Only for generic types with an integer primary key; bypasses the ORM, whether history and workflows run is not known (probably not). Use selectively.
+* **Reconciler without one query per deactivated object**: `Reconciler.run` collects monikers and loads every object to deactivate again with `findBObjectMoniker`.
+* **Retry a chunk record by record when its commit fails**, to isolate the failing record. Today the error aborts the import.
 * **Prefetch for `RelationProcessorFactoryBase`**: source and target lookups are only cached within a chunk, not prefetched.
+* **Prefetch for `ChainedRelationField`**: the chained factories look up record by record.
 
 ## Known errors
 
@@ -19,5 +23,16 @@ Open bugs, known errors and planned changes of the framework. User-facing behavi
 * **`RelationshipProcessor` does not keep `row_bo`.** `RelationProcessorFactoryBase.run_processor` passes the staging row as `row_bo`, but `AbstractProcessor.__init__` drops it; processors must override `__init__` to use it.
 
 ## Open questions
+
+Design and measurements of chunk mode: `docs/design/chunk_processing.md`.
+
+* **Duplicates after the run with objects to create (16.12.2026)**: count per key in the database for the newly created targets and related objects.
+* **Limit of the `in()` list.** `LookupCache.IN_BATCH_SIZE = 500` is an assumption; whether chunks with 500 distinct values per query work has not been observed.
+* **Does `withResolved` load the collections for `link_nm`?** Prerequisite for "Prefetch collections".
+* **Does `find` see objects created in the transaction but not committed yet?** `get_bo` assumes it does not and searches them with `createFilterForNewObjects`.
+* **Cached objects after `doCommitResume` and `doRollBack(sp)`.** The cache is cleared after every commit; whether objects held elsewhere stay usable is unknown.
+* **Case and trailing blanks of key attributes in the database.** `prefetch_equal` assumes the database compares at most as loosely as lower-casing and stripping (no accent-insensitive collation).
+* **State of the transaction after a failed `doCommitResume`.**
+* **`ValidationError` edge cases without rollback**: objects already created in `map_value` (`on_not_found_create`, `ChainedRelationField`) remain when a later field fails; a `ValidationError` in `pre_process`/`post_process` leaves values already written on an existing target. Does this occur in practice?
 
 * **Skipped records do not protect their targets from reconciliation.** A target whose record is skipped (`should_process`, no matching rule, `ifUpdate`) is not in the active keys and is deactivated if it is in the baseline, while the target of a *failed* record is protected. Intended?

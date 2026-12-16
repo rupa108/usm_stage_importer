@@ -112,4 +112,4 @@ What happens per staging record: the factory searches a `Server` with `serialNo 
 
   Python 2.7 works as well, but Jython is closer to the runtime in USM.
 * Open bugs, known errors and planned changes: [TODO.md](TODO.md).
-* Design notes on chunk processing: [docs/chunk_processing_plan.md](docs/chunk_processing_plan.md).
+* Design notes and measurements of chunk processing: [docs/design/chunk_processing.md](docs/design/chunk_processing.md).
