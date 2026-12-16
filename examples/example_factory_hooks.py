@@ -16,13 +16,19 @@ override one or more of the provided hooks:
         `undefined`) to skip the record entirely.
 
     Hook C - lifecycle/cross-cutting hooks:
-        should_process(tr, source_record)      -> per-record filter
-        on_target_created(tr, target, source)  -> notification on create
-        on_target_found(tr, target, source)    -> notification on update
-        on_record_failed(tr, row_bo, exc)      -> custom error handling
+        should_process(tr, source_record)          -> per-record filter
+        on_target_created(tr, target, source)      -> notification on create
+        on_target_found(tr, target, source)        -> notification on update
+        on_record_processed(tr, record, result)    -> after success (RowResult)
+        on_record_skipped(tr, record, result)      -> after a skip (result.reason)
+        on_record_failed(tr, row_bo, exc)          -> custom error handling;
+                                                      re-raise to abort the import
 
-All hooks have no-op/identity base implementations, so overriding is optional
-and fully backward compatible.
+All hooks have no-op/identity base implementations, so overriding is optional.
+The framework counts processed, skipped and failed records itself (see
+get_summary()). For more than hooks, override a pipeline step
+(resolve_source, select_processor, resolve_target, run_processor) or
+process_row itself; see the AbstractFactory docstring.
 """
 
 import traceback
@@ -83,7 +89,6 @@ class HookedSystemFactory(MappingProcessorFactory):
         super(HookedSystemFactory, self).__init__(*args, **kwargs)
         # Build expensive/shared state once and reuse it for every record.
         self.site_resolver = SiteResolver()
-        self.skipped_count = 0
 
     # --- Hook B: mangle/enrich the raw staging record -------------------------
     def prepare_source_record(self, tr, row_bo):
@@ -99,7 +104,6 @@ class HookedSystemFactory(MappingProcessorFactory):
     def should_process(self, tr, source_record):
         """Skip records that are flagged as obsolete in staging."""
         if source_record.getBOField("STATUS").getValue() == "OBSOLETE":
-            self.skipped_count += 1
             return False
         return True
 
@@ -118,13 +122,12 @@ class HookedSystemFactory(MappingProcessorFactory):
     def on_target_found(self, tr, target_bo, source_record):
         log_("Updating existing System '%s'." % target_bo.getMoniker(), VM.LOG_DEBUG, target_bo)
 
-    # --- Hook C: custom error handling ----------------------------------------
+    # --- Hook C: outcome notifications and custom error handling ---------------
+    def on_record_skipped(self, tr, record, result):
+        log_("Record '%s' skipped: %s" % (record.getMoniker(), result.reason), VM.LOG_INFO, record)
+
     def on_record_failed(self, tr, row_bo, exc):
         log_("Record '%s' failed and will be retried next run." % row_bo.getMoniker(), VM.LOG_WARN, row_bo)
-
-    def get_summary(self):
-        base = super(HookedSystemFactory, self).get_summary()
-        return "%s\nSkipped (filtered): %d" % (base, self.skipped_count)
 
 
 # ==============================================================================

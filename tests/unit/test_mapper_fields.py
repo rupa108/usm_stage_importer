@@ -154,6 +154,10 @@ class TestMapperFields(unittest.TestCase):
         context.processor = ProcessorMock()
         tr = MagicMock()
         context.get_transaction.return_value = tr
+        # The framework reads the transaction via the ``transaction`` property.
+        context.transaction = tr
+        # A MagicMock would invent a lookup cache; outside chunk mode there is none.
+        context.lookup_cache = None
         
         # Mock the source BO field
         source_bo = MagicMock()
@@ -210,6 +214,10 @@ class TestMapperFields(unittest.TestCase):
         context.processor = ProcessorMock()
         tr = MagicMock()
         context.get_transaction.return_value = tr
+        # The framework reads the transaction via the ``transaction`` property.
+        context.transaction = tr
+        # A MagicMock would invent a lookup cache; outside chunk mode there is none.
+        context.lookup_cache = None
         
         # Mock the source BO field
         source_bo = MagicMock()
@@ -287,6 +295,8 @@ class TestMapperFields(unittest.TestCase):
         context.source_bo = source_bo
         context.get_target.return_value = target_bo
         context.target_bo = target_bo
+        # A MagicMock would invent a lookup cache; outside chunk mode there is none.
+        context.lookup_cache = None
 
         field = ChainedRelationField("type_name", processor_or_factory=TypeMappingProcessor)
         field.set_target_field("type")

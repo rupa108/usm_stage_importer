@@ -1,5 +1,5 @@
 import unittest
-from mock import MagicMock, Mock, call
+from mock import ANY, MagicMock, Mock, call
 from tests.lib import test_support
 
 VM = test_support.bootstrap()
@@ -151,33 +151,35 @@ class TestMappingProcessorFactory(unittest.TestCase):
         result = self.factory.get_target_bo(transaction, self.row_bo3, ExampleProcessor) 
         self.assertIsNone(result)
 
-    def test_get_or_create_target(self):
+    def test_resolve_target(self):
         factory = MappingProcessorFactory(
             repository=StagingRepository(staging_bo_name="ExampleStagingBO"),
             default_processor_class=ExampleProcessor,
         )
         factory.generate_key = False
         
-        result_bo, created = factory.get_or_create_target(transaction, self.row_bo1, ExampleProcessor)
+        result_bo, created = factory.resolve_target(transaction, self.row_bo1, ExampleProcessor)
             
         self.assertEqual(result_bo, self.existing_bo1)
         self.assertFalse(created)
         
-        result_bo, created = factory.get_or_create_target(transaction, self.row_bo3, ExampleProcessor)
+        result_bo, created = factory.resolve_target(transaction, self.row_bo3, ExampleProcessor)
         new_pk = result_bo.getBOField("pk").getValue()
         self.assertIsNone(new_pk)
         self.assertTrue(created)
         
         factory.generate_key = True
-        result_bo, created = factory.get_or_create_target(transaction, self.row_bo3, ExampleProcessor)
+        result_bo, created = factory.resolve_target(transaction, self.row_bo3, ExampleProcessor)
         new_pk = result_bo.getBOField("pk").getValue()
         self.assertTrue(new_pk.startswith("KEY-"))
 
     def test_process_row(self):
         type_bo1 = self._createBO("TypeBO", {"type_name": "alt"})
-        result, created = self.factory.process_row(transaction, self.row_bo1)
-        self.assertEqual(result, self.existing_bo1)
-        type_bo2 = result.getBOField("type").getObject()
+        result = self.factory.process_row(transaction, self.row_bo1)
+        self.assertTrue(result.is_processed)
+        self.assertFalse(result.created)
+        self.assertEqual(result.target, self.existing_bo1)
+        type_bo2 = result.target.getBOField("type").getObject()
         self.assertEqual(type_bo1, type_bo2)
 
 
@@ -220,8 +222,8 @@ class TestMappingProcessorFactoryHooks(unittest.TestCase):
             default_processor_class=ExampleProcessor,
         )
 
-        factory.get_or_create_target = Mock(return_value=(mock_target_bo, True))
-        factory._mark_as_processed = Mock()
+        factory.resolve_target = Mock(return_value=(mock_target_bo, True))
+        factory.on_record_processed = Mock()
 
         mock_processor_instance = MagicMock(name="ProcessorInstance")
 
@@ -236,6 +238,7 @@ class TestMappingProcessorFactoryHooks(unittest.TestCase):
         spy_manager.attach_mock(factory.should_process, 'should_process')
         spy_manager.attach_mock(factory.on_target_created, 'on_target_created')
         spy_manager.attach_mock(factory.build_processor, 'build_processor')
+        spy_manager.attach_mock(factory.on_record_processed, 'on_record_processed')
 
         factory.process_all(transaction)
 
@@ -249,10 +252,14 @@ class TestMappingProcessorFactoryHooks(unittest.TestCase):
             call.prepare_source_record(transaction, mock_record),
             call.should_process(transaction, mock_record),
             call.on_target_created(transaction, mock_target_bo, mock_record),
-            call.build_processor(transaction, ExampleProcessor, mock_record, mock_target_bo, is_create=True)
+            call.build_processor(transaction, ExampleProcessor, mock_record, mock_target_bo, is_create=True),
+            call.on_record_processed(transaction, mock_record, ANY),
         ]
         
         spy_manager.assert_has_calls(expected_calls_sequence, any_order=False)
+        result = factory.on_record_processed.call_args[0][2]
+        self.assertEqual((result.target, result.created), (mock_target_bo, True))
+        self.assertEqual((factory.processed_count, factory.skipped_count, factory.failed_count), (1, 0, 0))
 
 
     def test_factory_lifecycle_with_existing_target(self):
@@ -264,9 +271,8 @@ class TestMappingProcessorFactoryHooks(unittest.TestCase):
 
         factory = MappingProcessorFactory(mock_repo, default_processor_class=ExampleProcessor)
         
-        factory.get_or_create_target = Mock(return_value=(mock_target_bo, False))
+        factory.resolve_target = Mock(return_value=(mock_target_bo, False))
         factory._skip_update = Mock(return_value=False)
-        factory._mark_as_processed = Mock()
         factory.build_processor = Mock(return_value=MagicMock())
 
         factory.on_target_found = Mock()

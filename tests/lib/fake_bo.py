@@ -11,6 +11,8 @@ structures so that unit tests can inspect the resulting state directly.
 The module is Python 2 / Jython compatible (the framework targets that runtime).
 """
 
+import re
+
 
 # ==============================================================================
 # Business object field
@@ -143,6 +145,7 @@ class FakeBo(dict):
         self['__type'] = bo_type
         self._bo_type_obj = bo_type_obj
         self._removed = False
+        self._new = False
         FakeBo._moniker_counter += 1
         self._moniker = "%s:%d" % (bo_type, FakeBo._moniker_counter)
 
@@ -212,6 +215,35 @@ class FakeFindResult(object):
         return len(self._matches) == 0
 
 
+class NewObjectPool(object):
+    """Opt-in emulation of objects created in the transaction but not
+    committed yet: ``find`` and iterators do not see them,
+    ``createFilterForNewObjects`` does, ``FakeTransaction.doCommitResume``
+    commits them. Disabled by default (then every object is visible to
+    ``find``); :meth:`FakeVMApi.reset` disables it again."""
+
+    def __init__(self):
+        self.enabled = False
+        self._objects = []
+
+    def add(self, bo):
+        if self.enabled:
+            bo._new = True
+            self._objects.append(bo)
+
+    def commit(self):
+        for bo in self._objects:
+            bo._new = False
+        del self._objects[:]
+
+    def reset(self):
+        self.commit()
+        self.enabled = False
+
+
+NEW_OBJECTS = NewObjectPool()
+
+
 class FakeFilter(object):
     """Result of ``createFilterForNewObjects`` - the new (uncommitted) matches."""
 
@@ -226,17 +258,53 @@ class FakeFilter(object):
 
 
 class FakeIterator(object):
-    """Iterates over BOs; supports ``committedAfter`` used for batch commits."""
+    """Emulates ``ApiBOIterator``: Python iteration plus ``hasNext``/``next``
+    and the fluent configuration methods. The configuration is only recorded
+    (no commits, no TRL filtering)."""
 
-    def __init__(self, records):
+    def __init__(self, records, condition=""):
         self._records = list(records)
+        self._pos = 0
+        self.condition = condition
         self.commit_batch_size = None
+        self.read_increment = None
+        self.trl_type = None
+        self.resolved = None
+        self.aborted = False
 
-    def committedAfter(self, size):
+    def commitedAfter(self, size):
         self.commit_batch_size = size
+        return self
+
+    # Old misspelling, kept for tests that still use it.
+    committedAfter = commitedAfter
+
+    def readIncrement(self, size):
+        self.read_increment = size
+        return self
+
+    def limitedTo(self, trl_type):
+        self.trl_type = trl_type
+        return self
+
+    def withResolved(self, fields):
+        self.resolved = list(fields)
+        return self
+
+    def hasNext(self):
+        return self._pos < len(self._records)
+
+    def next(self):
+        record = self._records[self._pos]
+        self._pos += 1
+        return record
+
+    def abort(self):
+        self.aborted = True
 
     def __iter__(self):
-        return iter(self._records)
+        while self.hasNext():
+            yield self.next()
 
 
 # ==============================================================================
@@ -269,18 +337,20 @@ class FakeBOType(object):
             FakeBo._moniker_counter += 1
             bo.getBOField(self.business_key_attr).setValue("KEY-%d" % FakeBo._moniker_counter)
         self._store.append(bo)
+        NEW_OBJECTS.add(bo)
         return bo
 
     # --- querying -------------------------------------------------------------
-    def _matches(self, condition):
+    def _matches(self, condition, new=False):
+        """Committed objects (``new=False``) or new ones (``new=True``) matching ``condition``."""
         if not condition:
-            return [bo for bo in self._store if not bo._removed]
-        field, value = _parse_condition(condition)
+            return [bo for bo in self._store if not bo._removed and bo._new == new]
+        field, values = _parse_condition(condition)
         result = []
         for bo in self._store:
-            if bo._removed:
+            if bo._removed or bo._new != new:
                 continue
-            if field in bo and bo.getBOField(field).getValue() == value:
+            if field in bo and _as_text(bo.getBOField(field).getValue()) in values:
                 result.append(bo)
         return result
 
@@ -288,25 +358,64 @@ class FakeBOType(object):
         return FakeFindResult(self._matches(condition))
 
     def createFilterForNewObjects(self, tr, condition):
-        # In these fakes there is no separate "new/uncommitted" pool, so the
-        # filter is always empty and lookups fall through to find().
-        return FakeFilter([])
+        # Empty unless the NEW_OBJECTS pool is enabled.
+        return FakeFilter(self._matches(condition, new=True))
 
     def createIterator(self, tr, condition=""):
-        return FakeIterator(self._matches(condition))
+        return FakeIterator(self._matches(condition), condition)
 
     def __repr__(self):
         return "<FakeBOType %s>" % self.name
 
 
+def _as_text(value):
+    """Values are compared as text, like the framework's string conditions."""
+    if value is None:
+        return None
+    return value if isinstance(value, basestring) else unicode(value)
+
+
+_LITERAL = re.compile(r"'((?:[^'\\]|\\.)*)'|(null|true|false|[-0-9.:\s]+)")
+
+
+def _parse_literals(text):
+    """Parse comma separated OQL literals (``'a\\'b'``, ``42``, ``null``)."""
+    values = []
+    for quoted, bare in _LITERAL.findall(text):
+        if quoted or not bare:
+            values.append(re.sub(r"\\(.)", r"\1", quoted))
+        else:
+            bare = bare.strip()
+            if bare:
+                values.append(None if bare == "null" else bare)
+    return values
+
+
 def _parse_condition(condition):
-    """Parse a trivial ``field == 'value'`` condition used by the framework."""
+    """Parse the conditions the framework builds: ``field == <literal>`` or
+    ``in(field, <literal>, ...)``. Returns ``(field, set_of_text_values)``."""
+    stripped = condition.strip()
+    if stripped.startswith("in(") and stripped.endswith(")"):
+        field, _, rest = stripped[3:-1].partition(",")
+        return field.strip(), set(_parse_literals(rest))
     if "==" not in condition:
         raise ValueError("Unsupported condition for FakeBOType: %r" % condition)
     left, right = condition.split("==", 1)
-    field = left.strip()
-    value = right.strip().strip("'\"")
-    return field, value
+    return left.strip(), set(_parse_literals(right))
+
+
+class FakeFunctionProvider(object):
+    """Emulates ``ApiFunctionProvider.getAsQueryLiteral`` (verified against
+    USM 5.3 for strings, null, numbers and booleans)."""
+
+    def getAsQueryLiteral(self, value):
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, long, float)):
+            return unicode(value)
+        return u"'" + unicode(value).replace(u"\\", u"\\\\").replace(u"'", u"\\'") + u"'"
 
 
 # ==============================================================================
@@ -327,6 +436,7 @@ class FakeTransaction(object):
 
     def doCommitResume(self):
         self.commit_count += 1
+        NEW_OBJECTS.commit()
 
 
 # ==============================================================================
@@ -336,19 +446,22 @@ class FakeTransaction(object):
 class FakeVMApi(object):
     """Stand-in for the global ``VM`` object used throughout the framework."""
 
-    # Logging levels
-    LOG_INFO = 10
-    LOG_WARN = 20
-    LOG_ERROR = 30
-    LOG_DEBUG = 40
-    LOG_EXCEPTION = 50
-    LOG_FINE = 60
-    LOG_FINER = 70
-    LOG_FINEST = 80
+    # Logging levels, values as documented for Application.persistentLogMessage
+    # (smaller = more important; LOG_FINE is a synonym for LOG_DEBUG).
+    LOG_EXCEPTION = 0
+    LOG_ERROR = 1
+    LOG_WARN = 2
+    LOG_INFO = 3
+    LOG_CONFIG = 4
+    LOG_DEBUG = 5
+    LOG_FINE = 5
+    LOG_FINER = 6
+    LOG_FINEST = 7
 
     # TRL constants
     TRL_ALL = "TRL_ALL"
     TRL_CURRENT = "TRL_CURRENT"
+    TRL_HISTORIC = "TRL_HISTORIC"
 
     def __init__(self):
         self._stores = {}
@@ -364,6 +477,7 @@ class FakeVMApi(object):
         for store in self._stores.values():
             del store[:]
         del self.log_messages[:]
+        NEW_OBJECTS.reset()
 
     def configure_type(self, name, business_key_attr=None, object_link_fields=None, collection_fields=None):
         """Register metadata for a BO type so links/keys behave correctly."""
@@ -392,6 +506,9 @@ class FakeVMApi(object):
             object_link_fields=cfg.get("object_link_fields"),
             collection_fields=cfg.get("collection_fields"),
         )
+
+    def getFunctionProvider(self):
+        return FakeFunctionProvider()
 
     def get_store(self, name):
         """Test helper: direct access to the in-memory store for a BO type."""
