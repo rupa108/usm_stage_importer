@@ -34,6 +34,12 @@ Design and measurements of chunk mode: `docs/design/chunk_processing.md`.
 * **Cached objects after `doCommitResume` and `doRollBack(sp)`.** The cache is cleared after every commit; whether objects held elsewhere stay usable is unknown.
 * **Case and trailing blanks of key attributes in the database.** `prefetch_equal` assumes the database compares at most as loosely as lower-casing and stripping (no accent-insensitive collation).
 * **State of the transaction after a failed `doCommitResume`.**
+* **One primary key lookup per processed record (observed in a production-like import, chunk mode).** The SQL trace shows a PK lookup for every record, also for targets that do not change; no `UPDATE` and no history entries follow. The framework calls `setValue`/`setObject` on every mapped field without comparing (`PlainField.set_target_value`, `RelationField.set_target_value`), so one candidate is the ORM checking written objects at commit. Other candidates: iterators that load objects one by one by PK after reading the keys, or lazy loading. To check:
+  1. Which table do the lookups hit (target, staging, related objects)?
+  2. When do they run: during processing or bundled at the commit?
+  3. Do they disappear with `set_target_value` disabled for a test run?
+
+  Worth optimizing only if their total time (count × average duration) is a relevant share of the chunk time. If `setValue` is the cause, skip it only where no ORM cast is involved: both values are strings and equal, or both `None`; write in every other case (an unneeded write is harmless, a skipped one is not). Re-implementing the ORM casts for a full comparison is out of scope. Alternative for all types: let the ORM cast on an unregistered object (`ApiBOType.createBOWithoutRegister`) and compare the result; whether that casts identically and has no side effects is not known.
 * **`ValidationError` edge cases without rollback**: objects already created in `map_value` (`on_not_found_create`, `ChainedRelationField`) remain when a later field fails; a `ValidationError` in `pre_process`/`post_process` leaves values already written on an existing target. Does this occur in practice?
 
 * **Skipped records do not protect their targets from reconciliation.** A target whose record is skipped (`should_process`, no matching rule, `ifUpdate`) is not in the active keys and is deactivated if it is in the baseline, while the target of a *failed* record is protected. Intended?
