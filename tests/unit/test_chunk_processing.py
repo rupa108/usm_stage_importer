@@ -57,10 +57,12 @@ class CaseInsensitiveType(object):
     """BO type stub whose ``in()`` queries compare case-insensitively, like
     some database collations do. Records the queries it receives."""
 
-    def __init__(self, rows, attr="code"):
+    def __init__(self, rows, attr="code", fold=None):
         self.rows = rows
         self.attr = attr
         self.queries = []
+        #: How the "database" compares; lower-casing unless given.
+        self.fold = fold or (lambda v: v.lower())
 
     def getName(self):
         return "CaseInsensitive"
@@ -68,9 +70,9 @@ class CaseInsensitiveType(object):
     def createIterator(self, tr, condition):
         self.queries.append(condition)
         field, values = fake_bo._parse_condition(condition)
-        wanted = set(v.lower() for v in values if v is not None)
+        wanted = set(self.fold(v) for v in values if v is not None)
         return fake_bo.FakeIterator(
-            [bo for bo in self.rows if bo.getBOField(field).getValue().lower() in wanted])
+            [bo for bo in self.rows if self.fold(bo.getBOField(field).getValue()) in wanted])
 
 
 def make_bo(type_name, **values):
@@ -177,12 +179,27 @@ class TestLookupCache(unittest.TestCase):
         self._prefetch(bo_type, [u"B"])
         self.assertIsNone(self._get(bo_type, u"B"))
 
-    def test_unexplained_rows_prevent_not_found_entries(self):
-        # The database returned a row that matches no requested value exactly,
-        # so "not found" cannot be concluded for the other values.
-        bo_type = CaseInsensitiveType([make_bo("T", code=u"x")])
-        self._prefetch(bo_type, [u"X", u"Z"])
+    def test_case_variant_does_not_prevent_other_not_found_entries(self):
+        # Only 'x' exists. It is a case variant of the requested 'X', so only
+        # 'X' is left to find(); 'Z' is still known to be missing and 'A' is
+        # still a hit.
+        a = make_bo("T", code=u"A")
+        bo_type = CaseInsensitiveType([a, make_bo("T", code=u"x")])
+        self._prefetch(bo_type, [u"A", u"X", u"Z"])
+        self.assertEqual(self._get(bo_type, u"A"), (a, False))
         self.assertIsNone(self._get(bo_type, u"X"))
+        self.assertEqual(self._get(bo_type, u"Z"), (None, False))
+
+    def test_unexplained_rows_prevent_not_found_entries(self):
+        # An accent-insensitive "database" returns u'caf\xe9' for 'cafe': the
+        # row is not even a case/blank variant of a requested value, so the
+        # database compares more loosely than assumed and "not found" cannot
+        # be concluded for any value of the batch.
+        def fold(v):
+            return v.lower().replace(u"\xe9", u"e")
+        bo_type = CaseInsensitiveType([make_bo("T", code=u"caf\xe9")], fold=fold)
+        self._prefetch(bo_type, [u"cafe", u"Z"])
+        self.assertIsNone(self._get(bo_type, u"cafe"))
         self.assertIsNone(self._get(bo_type, u"Z"))
 
     def test_values_with_quotes_are_prefetched(self):

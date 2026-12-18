@@ -419,9 +419,11 @@ class LookupCache(object):
 
         * a value is stored as found only if every returned row that folds to
           the same lower-cased/stripped key matches it exactly;
-        * a value is stored as "not found" only if every returned row matched
-          one of the requested values exactly and no returned row folds to the
-          same key (e.g. ``'a'`` requested, ``'A'`` found).
+        * a value is stored as "not found" only if no returned row folds to
+          the same key (e.g. ``'a'`` requested, ``'A'`` found) and every
+          returned row folds to the key of some requested value. A row that
+          does not (the database matched more loosely than assumed) prevents
+          all "not found" entries of its batch.
 
         ANNAHME: The database is at most as loose as lower-casing and stripping
         (e.g. no accent-insensitive collation).
@@ -449,6 +451,7 @@ class LookupCache(object):
         for start in range(0, len(texts), self.IN_BATCH_SIZE):
             part = texts[start:start + self.IN_BATCH_SIZE]
             requested = set(part)
+            requested_folded = set([t.strip().lower() for t in part])
             query = "in(%s, %s)" % (attr_name, ", ".join([string_literal(t, provider) for t in part]))
 
             found = {}
@@ -466,7 +469,10 @@ class LookupCache(object):
                 folded_counts[folded] = folded_counts.get(folded, 0) + 1
                 if text in requested:
                     found.setdefault(text, []).append(bo)
-                else:
+                elif folded not in requested_folded:
+                    # Not even a case/blank variant of a requested value: the
+                    # database compares more loosely than assumed, so no value
+                    # of this batch can be concluded as "not found".
                     unexplained = True
 
             for text in part:
