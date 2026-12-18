@@ -30,7 +30,10 @@ Without `chunk_size` every lookup is a separate `find` and the commit interval i
 | target by match key with `processor_func` | only with `prefetch=True` on the match key field |
 | `RelationField` with `target_lookup_field` | yes |
 | `RelationField` with `target_lookup_field` + `lookup_value_func` | only with `prefetch=True` on the field |
-| `RelationField` with `target_lookup_func` or `processor_func`, `StaticRelationField`, `ChainedRelationField` | no; looked up per record, the result is reused within the chunk |
+| `RelationField` with `target_lookup_func` | no; one `find` per distinct condition, the result is reused within the chunk |
+| `RelationField` with `processor_func` | no; the function returns the object itself, the framework neither caches nor sees its lookups |
+| `StaticRelationField` | no; looked up once, then kept on the field |
+| `ChainedRelationField` | no; the chained factory looks up per record, the result is reused within the chunk |
 
 `prefetch=True` makes the function run once more per record, before the mapping, with a `LookupContext`. Only set it for functions without side effects.
 
@@ -79,7 +82,8 @@ Ahead of the mapping they get a `LookupContext` (see [mapping_processor.md](mapp
 | Symptom in the statistics | Cause | Remedy |
 |---|---|---|
 | `finds` about one per record | a relation uses `lookup_value_func` without `prefetch=True` | set `prefetch=True` if the function has no side effects |
-| `finds` about one per record | `target_lookup_func` or `processor_func` in a `RelationField` | use `target_lookup_field`, if needed with `lookup_value_func` |
+| `finds` about one per record | `target_lookup_func` in a `RelationField` | use `target_lookup_field`, if needed with `lookup_value_func` |
+| slow, but few `finds` | `processor_func` in a `RelationField`: its lookups do not appear in the statistics | use `target_lookup_field`, if needed with `lookup_value_func`, or cache inside the function |
 | no statistics line at all | the import runs without `chunk_size` | pass `chunk_size` to `run()` |
 
 Lookups the framework cannot see (your own `find`s in `pre_process()`, `post_process()` or field functions) are not prefetched. Cache their results yourself if they repeat, e.g. reference data in a module-level dict that is reset at the start of `main()`.
