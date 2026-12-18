@@ -12,6 +12,7 @@ Open bugs, known errors and planned changes of the framework. User-facing behavi
 * **Retry a chunk record by record when its commit fails**, to isolate the failing record. Today the error aborts the import.
 * **Prefetch for `RelationProcessorFactoryBase`**: source and target lookups are only cached within a chunk, not prefetched.
 * **Prefetch for `ChainedRelationField`**: the chained factories look up record by record.
+* **Prefetchable lookups instead of `processor_func`** (only if the current gains are not enough): lookups in a `processor_func` are neither cached nor prefetched, because the framework does not know what the result depends on. Preferred: extend the declarative lookup forms the framework can prefetch safely, e.g. a composite key (equality on several attributes, loaded with `in()` and matched in Python). Free hints from the script (a cache key function for memoizing per chunk, or a batch loader `values -> {value: bo}`) are possible but put correctness on the script author: a wrong hint links wrong objects silently, and a batch loader has to handle ambiguous matches, case and collation itself. First check which patterns the `processor_func`s of real imports use.
 
 ## Known errors
 
